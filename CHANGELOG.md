@@ -3,7 +3,11 @@
 Semantic versioning. While the LUD-25 draft is unmerged, `0.x` minor bumps may
 carry breaking changes; pin an exact version.
 
-## Unreleased
+## 0.4.0 - 2026-12-06
+
+**Breaking wire update.** Use a mint that supports form POST swaps and timed
+certificates. Re-fetch a current certificate for a previously issued note
+before treating it as certified.
 
 - Track LUD-25 and LUD-26 at `b071263` and pin conformance 0.19.0.
 - Send form POST swaps and public note lookups in the sync and async clients.
