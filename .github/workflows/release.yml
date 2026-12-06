@@ -82,6 +82,21 @@ jobs:
         run: |
           python -m build
           python -m twine check dist/*
+          python - <<'PY'
+          from pathlib import Path
+          import subprocess
+          import tarfile
+
+          tracked = set(subprocess.check_output(['git', 'ls-files', '-z'], text=True).split('\0'))
+          allowed = tracked | {'PKG-INFO'}
+          with tarfile.open(next(Path('dist').glob('*.tar.gz'))) as archive:
+              unexpected = [
+                  member.name for member in archive.getmembers()
+                  if member.isfile() and member.name.partition('/')[2] not in allowed
+              ]
+          if unexpected:
+              raise SystemExit('Unexpected files in the source distribution:\n' + '\n'.join(unexpected))
+          PY
 
       - name: Smoke-test the built wheel
         env:

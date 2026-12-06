@@ -3,6 +3,11 @@
 Semantic versioning. While the LUD-25 draft is unmerged, `0.x` minor bumps may
 carry breaking changes; pin an exact version.
 
+## 0.4.1 - 2026-12-06
+
+- Keep the source distribution limited to this repository's package, tests
+  and documentation. The SDK behaviour is the same as 0.4.0.
+
 ## 0.4.0 - 2026-12-06
 
 **Breaking wire update.** Use a mint that supports form POST swaps and timed
