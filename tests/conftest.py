@@ -33,7 +33,8 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "src"))
 
 
 def load_vectors(name: str) -> dict:
-    path = VECTORS / name
+    fixtures = Path(__file__).with_name("fixtures")
+    path = fixtures / name if name in {"signature.json", "derivation.json", "untimed-certificates.json"} else VECTORS / name
     if not path.exists():
         pytest.skip(f"conformance vectors not found at {VECTORS}")
     return json.loads(path.read_text())

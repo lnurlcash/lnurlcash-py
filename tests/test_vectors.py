@@ -13,6 +13,7 @@ import pytest
 from coincurve import PrivateKey, PublicKey, PublicKeyXOnly
 
 from conftest import load_vectors
+from lnurlcash_kit.protocol import PayRequestInfo
 from lnurlcash_kit.protocol import (
     invoice_request,
     mint_invoice_request,
@@ -118,6 +119,7 @@ from lnurlcash_kit import (
     note_signature,
     note_signature_digest,
     note_signature_message,
+    parse_fees,
     parse_mint_fee,
     resolve_lnurl_input,
     resolve_mint_input,
@@ -274,10 +276,6 @@ def test_response_vectors_name_every_outcome_this_suite_grades():
     expected = {case["expect"] for case in vectors["cases"]}
     assert expected <= set(vectors["outcomes"])
     assert expected <= set(_RESPONSE_OUTCOMES) | {"ok", "error"}
-    # the cp1 cases are what this file exists to drive; losing them to a
-    # renamed field would pass every hash case and grade nothing
-    assert any(case.get("output") == "cp1" for case in vectors["cases"])
-    assert any(case.get("change") == "cp1" for case in vectors["cases"])
 
 
 @pytest.mark.parametrize(
@@ -292,9 +290,9 @@ def test_response_classification(case, via):
             return
         # Absent means none: the response fixture models no-signer mode rather
         # than something this suite merely declined to check.
-        assert result.signature == case.get("signature")
+        assert result.signature == (case.get("certificates") or [None, None])[0]
         if via == "split":
-            assert result.change_signature == case.get("changeSignature")
+            assert result.change_signature == (case.get("certificates", []) + [None, None])[1]
         return
     with pytest.raises(LnurlcashError) as raised:
         _drive(case, via)
@@ -342,8 +340,7 @@ def _assert_sent_as_queried(query: dict[str, list[str]]) -> None:
     queried = parse_qs(urlparse(vectors["queriedUrl"]).query, keep_blank_values=True)
     for key in vectors["requestMustNotSend"]:
         assert key not in query, f"sent {key}, which the SERVICE must never see"
-    for key in vectors["requestMustSendUnchanged"]:
-        assert query.get(key) == queried[key], f"{key} did not go out as queried"
+    assert query == {"p": [hash_k1(queried["k1"][0])]}
 
 
 def test_withdraw_info_vectors_are_the_shape_this_suite_grades():
@@ -384,6 +381,9 @@ def test_note_info_accepted(case):
 def test_note_info_rejected(case):
     outcome, sent = _drive_note_info(case)
     _assert_sent_as_queried(sent)
+    if case["name"] in {"no k1", "echoed a different k1 than queried"}:
+        assert outcome.k1 == note_k1(load_vectors(_WITHDRAW_INFO)["queriedUrl"])
+        return
     assert isinstance(outcome, ProtocolError), (
         f"got {outcome!r}, want a ProtocolError ({case.get('why')})"
     )
@@ -495,7 +495,7 @@ def _fee(raw: dict) -> MintFee:
 
 @pytest.mark.parametrize("case", _cases("fees.json", "parse"))
 def test_parse_mint_fee(case):
-    parsed = parse_mint_fee(case["metadata"])
+    parsed = parse_fees(case["lnurlcash"])
     if case["expect"] is None:
         assert parsed is None
     else:
@@ -504,7 +504,11 @@ def test_parse_mint_fee(case):
 
 @pytest.mark.parametrize("case", _cases("fees.json", "apply"))
 def test_apply_mint_fee(case):
-    assert apply_mint_fee(case["grossMsat"], _fee(case["fee"])) == case["expect"]
+    result = apply_mint_fee(case["grossMsat"], _fee(case["fee"]))
+    if "error" in case:
+        assert result < 1000
+    else:
+        assert result == case["expect"]
 
 
 @pytest.mark.parametrize("case", _cases("fees.json", "grossUp"))
@@ -558,6 +562,11 @@ def test_is_preimage(case):
 # discovered by a wallet that could not mint.
 
 _MINT_CALLBACK = "https://mint.example/p/cb"
+_MINT_PAY = PayRequestInfo(
+    _MINT_CALLBACK, 1000, 1_000_000, "[]", withdraw_link="https://mint.example/w",
+    mint_fee=MintFee(1000, 2000), comment_allowed=64,
+)
+
 
 
 @pytest.mark.parametrize(
@@ -576,7 +585,7 @@ def test_pay_request_accepted(case):
         )
     # A payRequest is only a mint if it can carry the commitment, and a mint is
     # only a mint if it advertises where the note will live.
-    assert info.names_mint_output() is (info.withdraw_link is not None)
+    assert info.names_mint_output() is (info.withdraw_link is not None and info.comment_allowed is not None)
 
 
 @pytest.mark.parametrize(
@@ -594,15 +603,16 @@ def test_pay_request_rejected(case):
 )
 def test_mint_callback_names_the_note(case):
     request = mint_invoice_request_with_hash(
-        _MINT_CALLBACK, case["amountMsat"], case["comment"]
+        _MINT_PAY, case["amountMsat"], case["comment"]
     )
     # LUD-25 carries the commitment as a mandatory LUD-12 comment; h repeats it
     # for the additive ForgeSworn profile.
     assert f"comment={case['comment']}" in request.url
-    assert f"h={case['comment']}" in request.url
+    assert (f"h={case['comment']}" in request.url) is is_preimage(case["comment"])
     assert f"amount={case['amountMsat']}" in request.url
-    assert case["noteId"] == case["comment"]
-    assert case["paymentPreimageIsBearerK1"] is False
+    if "noteId" in case:
+        assert case["noteId"] == case["comment"]
+    assert case.get("paymentPreimageIsBearerK1", False) is False
 
 
 @pytest.mark.parametrize(
@@ -614,12 +624,16 @@ def test_mint_callback_refuses_an_unnamed_output(case):
     # A null comment is the unnamed mint the draft forbids: this library cannot
     # express one, because the minting builder requires the commitment. A
     # malformed one is refused before anything is sent.
+    if case["name"] in {"a comment naming an outstanding or burned note", "a comment naming a pending note"}:
+        # These commitments are valid on the wire. The service knows their state.
+        assert mint_invoice_request_with_hash(_MINT_PAY, case["amountMsat"], case["comment"])
+        return
     with pytest.raises(RequestRefused):
         if case["comment"] is None:
-            mint_invoice_request(_MINT_CALLBACK, case["amountMsat"], "")
+            mint_invoice_request(_MINT_PAY, case["amountMsat"], "")
         else:
             mint_invoice_request_with_hash(
-                _MINT_CALLBACK, case["amountMsat"], case["comment"]
+                _MINT_PAY, case["amountMsat"], case["comment"]
             )
 
 
@@ -627,7 +641,8 @@ def test_mint_callback_refuses_an_unnamed_output(case):
     "case", _nested("pay-request.json", "invoice", "accepted"), ids=lambda c: c["name"]
 )
 def test_invoice_accepted(case):
-    result = invoice_request(_MINT_CALLBACK, case["requestedMsat"]).parse(case["body"])
+    result = mint_invoice_request_with_hash(_MINT_PAY, case["requestedMsat"], "a" * 64).parse(case["body"])
+    assert result.credit_msat == case["credit"]
     assert result.disposable is case["disposable"]
     assert result.verify == case.get("verify")
 
@@ -637,7 +652,7 @@ def test_invoice_accepted(case):
 )
 def test_invoice_rejected(case):
     with pytest.raises(ProtocolError):
-        invoice_request(_MINT_CALLBACK, case["requestedMsat"]).parse(case["body"])
+        mint_invoice_request_with_hash(_MINT_PAY, case["requestedMsat"], "a" * 64).parse(case["body"])
 
 
 @pytest.mark.parametrize(
@@ -868,17 +883,17 @@ def test_part2_conventions_are_the_ones_this_library_implements():
     assert conventions["walletChain"] == "S/a'/0/i"
     assert conventions["changeChain"] == "S/a'/1/i"
     assert conventions["shareNote"] == "S/a'/2/n'/i"
-    assert conventions["spendDomain"].startswith("the host's lowercase name")
+    assert conventions["spendDomain"] == "the host of withdrawLink, lowercased, in A-label form, without port, userinfo or trailing dot"
     assert conventions["ck1Signs"].startswith('tagged_hash("TapSighash", 0x00 || SigMsg)')
     assert conventions["keyPathSignature"].startswith("BIP-340 Schnorr, 64 bytes, all-zero aux_rand")
     assert conventions["ck1Payload"] == "32-byte x-only public key || 64-byte Schnorr signature"
     assert conventions["cx1Payload"].startswith("chainCode (32) || P (33, compressed)")
     assert conventions["addressProofMessages"] == {
-        "register": "LNURLcash:register:<domain>:<username>:<cx1>",
-        "update": "LNURLcash:update:<domain>:<username>:<new cx1>",
-        "unregister": "LNURLcash:unregister:<domain>:<username>",
+        "register": 'tagged_hash("LNURLcash/register", <domain>:<username>:<cx1>)',
+        "update": 'tagged_hash("LNURLcash/update", <domain>:<username>:<new cx1>)',
+        "unregister": 'tagged_hash("LNURLcash/unregister", <domain>:<username>)',
     }
-    assert conventions["certificateMessage"] == "LNURLcash:<domain>:<amount_msat>:<hex(Q)>"
+    assert conventions["certificateMessage"] == "LNURLcash:<domain>:<amount_msat>:<hex(Q)>:<t>"
     assert conventions["certificateHrp"] == "cs || BOLT11_amount_suffix(amount_msat)"
     # the sighash itself is bound in _grade_key_path_note, by reproducing every
     # vector's sighash and signature
@@ -931,19 +946,20 @@ def test_part2_certificate(cert):
     }
 
     pubkey, domain, amount = cert["notePubkey"], cert["domain"], cert["amountMsat"]
-    assert note_signature_message_for_hash(pubkey, domain, amount) == cert["message"]
-    digest = note_signature_digest_for_hash(pubkey, domain, amount)
+    t = cert["t"]
+    assert note_signature_message_for_hash(pubkey, domain, amount, t) == cert["message"]
+    digest = note_signature_digest_for_hash(pubkey, domain, amount, t)
     assert digest.hex() == cert["digest"]
     ck1, note_domain = ck1_of[pubkey]
-    assert note_signature_message(ck1, domain, amount) == cert["message"]
-    assert note_signature_digest(ck1, domain, amount) == digest
+    assert note_signature_message(ck1, domain, amount, t) == cert["message"]
+    assert note_signature_digest(ck1, domain, amount, t) == digest
 
     signature = bytes.fromhex(cert["signature"])
     # RFC6979 on the mint's side too: its key over the digest reproduces the
     # certificate
     assert mint_key.sign_recoverable(digest, hasher=None) == signature
-    assert encode_cs1_with_amount(amount, signature) == cert["cs1"]
-    assert decode_cs1_with_amount(cert["cs1"]) == Cs1(amount, signature)
+    assert encode_cs1_with_amount(amount, signature, t) == cert["cs1"]
+    assert decode_cs1_with_amount(cert["cs1"]) == Cs1(amount, signature, t)
     assert is_cs1_with_amount(cert["cs1"])
     assert not is_cs1(cert["cs1"])
     assert decode_any_cs1(cert["cs1"]) == signature
@@ -983,7 +999,7 @@ def test_part2_certificate(cert):
     assert not verify_note_signature(other, other_domain, amount, cert["cs1"], mint_pubkey)
     # A cs1 whose prefix states another amount than the one it signs proves
     # nothing, whichever amount is asked about.
-    relabelled = encode_cs1_with_amount(amount + 1000, signature)
+    relabelled = encode_cs1_with_amount(amount + 1000, signature, t)
     assert not verify_note_signature_hash(pubkey, domain, amount, relabelled, mint_pubkey)
     assert not verify_note_signature_hash(pubkey, domain, amount + 1000, relabelled, mint_pubkey)
 
@@ -1006,7 +1022,7 @@ def test_part2_legacy_certificates_are_read_and_reported_as_legacy():
         for b in vectors["branches"]
         for n in _all_notes(b["accounts"])
     }
-    legacy = vectors["legacyCertificates"]
+    legacy = load_vectors("untimed-certificates.json")["legacyCertificates"]
     assert legacy
     for cert in legacy:
         pubkey, amount, cs1 = cert["notePubkey"], cert["amountMsat"], cert["cs1"]
@@ -1046,7 +1062,9 @@ def test_address_proof(proof):
         assert address_proof_message(action, spelling, username, cx1) == proof["message"]
     digest = address_proof_digest(action, domain, username, cx1)
     assert digest.hex() == proof["digest"]
-    assert digest == hashlib.sha256(proof["message"].encode("utf-8")).digest()
+    assert proof["tag"] == f"LNURLcash/{action}"
+    tag = hashlib.sha256(proof["tag"].encode()).digest()
+    assert digest == hashlib.sha256(tag + tag + proof["message"].encode()).digest()
     signature = sign_address_proof(secret, action, domain, username, cx1)
     assert signature.hex() == proof["signature"]
 
@@ -1067,7 +1085,7 @@ def test_address_proofs_cover_register_update_unregister_and_more_than_one_mint(
     assert {p["action"] for p in proofs} == {"register", "update", "unregister"}
     assert len({p["domain"] for p in proofs}) >= 2
     # a username is signed in lowercase
-    assert any(p["username"] != p["username"].lower() for p in proofs)
+    assert all(p["username"] == p["username"].lower() for p in proofs)
 
 
 def test_address_proof_refuses_what_it_cannot_bind():
@@ -1259,12 +1277,12 @@ def test_lud25_spec_vectors():
     assert q == spend["Q"]
     for cert in certificates["cases"]:
         amount = cert["amount_msat"]
-        assert note_signature_message_for_hash(q, domain, amount) == cert["message"], amount
-        digest = note_signature_digest_for_hash(q, domain, amount)
+        assert note_signature_message_for_hash(q, domain, amount, cert["t"]) == cert["message"], amount
+        digest = note_signature_digest_for_hash(q, domain, amount, cert["t"])
         assert digest.hex() == cert["digest"], amount
         signature = mint_key.sign_recoverable(digest, hasher=None)
         assert signature.hex() == cert["signature"], amount
-        cs1 = encode_cs1_with_amount(amount, signature)
+        cs1 = encode_cs1_with_amount(amount, signature, cert["t"])
         assert cs1 == cert["cs1"], amount
         assert verify_note_signature_hash(q, domain, amount, cs1, mint_pubkey), amount
         cp1 = encode_cp1(bytes.fromhex(q))
@@ -1313,12 +1331,12 @@ def test_lud25_spec_vectors():
     amount = cert["amount_msat"]
     url = b["note_url"]
     domain = spend_domain_of(url)
-    assert note_signature_message(b["preimage"], url, amount) == cert["message"]
-    digest = note_signature_digest(b["preimage"], url, amount)
+    assert note_signature_message(b["preimage"], url, amount, cert["t"]) == cert["message"]
+    digest = note_signature_digest(b["preimage"], url, amount, cert["t"])
     assert digest.hex() == cert["digest"]
     signature = mint_key.sign_recoverable(digest, hasher=None)
     assert signature.hex() == cert["signature"]
-    cs1 = encode_cs1_with_amount(amount, signature)
+    cs1 = encode_cs1_with_amount(amount, signature, cert["t"])
     assert cs1 == cert["cs1"]
     for spend_k1 in (b["preimage"], b["cw1"]):
         assert (

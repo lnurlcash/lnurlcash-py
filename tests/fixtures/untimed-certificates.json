@@ -1,0 +1,22 @@
+{
+  "legacyCertificates": [
+    {
+      "superseded": true,
+      "notePubkey": "9820be6eb2fd00e6dd739f029e58f61f4ae19a8ded723fc670db052285be2f80",
+      "amountMsat": 1000,
+      "message": "LNURLcash:1000:9820be6eb2fd00e6dd739f029e58f61f4ae19a8ded723fc670db052285be2f80",
+      "digest": "43c45f2f838dd0c23b6998375951ae41cfed5138d991dd48efe64cbd81447506",
+      "signature": "768640b7b53f8bffd443ffc2e40b2fc1598f8e2f9f79472b16e99f94cffd44d3668b040a40ddbdaa3cbd8be0ebdf0942cc67cbd2d567754f3132518f7815e55101",
+      "cs1": "cs10n1w6rypda4879ll4zrllpwgze0c9vclr30nau5w2ckax0efnlagnfkdzcypfqdm0d28j7chc8tmuy59nr8e0fd2em4fucny5v00q2725gphc7x6r"
+    },
+    {
+      "superseded": true,
+      "notePubkey": "be099b4e43dd97e630fb08aa70be58101d7d3f9016244624e6a02ac570ea5493",
+      "amountMsat": 21000,
+      "message": "LNURLcash:21000:be099b4e43dd97e630fb08aa70be58101d7d3f9016244624e6a02ac570ea5493",
+      "digest": "6dfad098245b97bdb5c0b584acb86abee5444b4070c60e7f2589132125cd72d5",
+      "signature": "9b54e6a24e60aa3c45941c0e782bca031aab13326669bea6e6d62211a11747787463efb4b4de5a7a4fb6371ac045534d803954c6daf7f522de13a51e3d5ba3f100",
+      "cs1": "cs210n1nd2wdgjwvz4rc3v5rs88s272qvd2kyejve5mafhx6c3prgghgau8gcl0kj6dukn6f7mrwxkqg4f5mqpe2nrd4al4yt0p8fg784d68ugq8y0988"
+    }
+  ]
+}

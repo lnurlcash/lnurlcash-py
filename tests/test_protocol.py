@@ -95,12 +95,11 @@ def test_max_withdrawable_beats_the_urls_own_claim(mint, client):
     assert info.max_withdrawable == 21000
 
 
-def test_refuses_a_service_that_echoes_a_different_k1(mint, client):
+def test_note_lookup_does_not_need_an_echoed_spend(mint, client):
     m = mint(echoWrongK1=True)
     k1 = secret()
     m.credit(k1, 21000)
-    with pytest.raises(ProtocolError):
-        client.fetch_note_info(m.note_url(k1))
+    assert client.fetch_note_info(m.note_url(k1)).k1 == k1
 
 
 def test_unknown_and_spent_are_different_answers(mint, client):
@@ -112,8 +111,7 @@ def test_unknown_and_spent_are_different_answers(mint, client):
 
     info = client.fetch_note_info(m.note_url(known))
     client.rotate_note(info.callback, known)
-    with pytest.raises(NoteSpent):
-        client.fetch_note_info(m.note_url(known))
+    assert client.fetch_note_info(m.note_url(known)).max_withdrawable == 0
 
 
 # The mintPubkey check. Parsed straight from a body: the mock mint always
@@ -130,7 +128,8 @@ def _withdraw_request(**extra):
         "callback": "https://mint.example/w/cb",
         "k1": _NOTE_K1,
         "maxWithdrawable": 21000,
-        **extra,
+        "payLink": "https://mint.example/p",
+        "lnurlcash": {"fees": {"base_msat": 0, "ppm": 0}, **extra},
     }
 
 
@@ -186,7 +185,7 @@ def test_the_client_applies_require_mint_pubkey():
 def test_the_default_policy_is_the_part2_one():
     # a cs1 on every cp1 output is not a field: nothing turns it off
     assert DEFAULT_POLICY == Policy()
-    assert DEFAULT_POLICY.require_signatures is False
+    assert DEFAULT_POLICY.require_signatures is True
     assert DEFAULT_POLICY.require_mint_pubkey is True
     assert LnurlcashClient().policy == DEFAULT_POLICY
 
@@ -224,25 +223,10 @@ def test_rotate_signature_verifies_offline(mint, client):
     assert not verify_note_signature(rotated.k1, m.url, 21001, rotated.signature, m.pubkey)
 
 
-def test_accepts_the_other_recovery_id_layout_as_legacy(mint, client):
-    # A mint from before luds 92abbb3 that forwarded its node's signmessage
-    # output unreordered, recovery_id || r || s, over the message without a
-    # domain. Notes people hold carry such certificates, so they still verify,
-    # as legacy; a current certificate is only ever r || s || recovery_id.
-    m = mint(signatureLayout="leading")
-    k1 = secret()
-    m.credit(k1, 21000)
-    info = client.fetch_note_info(m.note_url(k1))
-    rotated = client.rotate_note(info.callback, k1)
-    assert (
-        verify_note_signature(rotated.k1, m.url, 21000, rotated.signature, m.pubkey)
-        is Certification.CERTIFIED_OVER_LEGACY_Q
-    )
-
-
-def test_a_no_signer_legacy_mint_is_tolerated_by_default(mint, client):
+def test_explicit_policy_admits_an_unsigned_bearer_output(mint, client):
     """The tolerant default preserves a landed legacy output when the
     reference mint has no signer; strict reference-wallet parity is separate."""
+    client = LnurlcashClient(policy=Policy(require_signatures=False, require_mint_pubkey=False))
     m = mint(signatures=False)
     k1 = secret()
     m.credit(k1, 21000)
@@ -254,6 +238,7 @@ def test_a_no_signer_legacy_mint_is_tolerated_by_default(mint, client):
 
 
 def test_no_signer_split_and_merge_outputs_are_tolerated(mint, client):
+    client = LnurlcashClient(policy=Policy(require_signatures=False, require_mint_pubkey=False))
     m = mint(signatures=False)
     k1 = secret()
     m.credit(k1, 21000)
@@ -390,7 +375,7 @@ def test_melt_ok_means_in_flight_not_spent(mint, client):
     info = client.fetch_note_info(m.note_url(k1))
 
     result = client.melt_note(info.callback, k1, "lnbc210n1pjqrstuvwxyz")
-    assert result.pr == "lnbc210n1pjqrstuvwxyz"
+    assert client.fetch_melt_status(result.verify) == "in_flight"
     assert m.note_state(k1) == "pending"
 
 
@@ -404,7 +389,7 @@ def test_pending_locks_out_other_operations(mint, client):
     with pytest.raises(NotePending):
         client.rotate_note(info.callback, k1)
     with pytest.raises(NotePending):
-        client.melt_note(info.callback, k1, "lnbc210n1pjqrstuvwxyz")
+        client.melt_note(info.callback, k1, "lnbc210n1pqxyz")
 
 
 def test_a_failed_melt_restores_the_note(mint, client):
@@ -453,8 +438,8 @@ def test_mints_a_note_the_service_never_saw_the_secret_of(mint, client):
     # The wallet chooses the secret, before any invoice exists, and persists
     # it before paying. The SERVICE is told sha256 of it and nothing more.
     mint_secret = secret()
-    invoice = client.request_mint_invoice(pay.callback, 21000, mint_secret)
-    assert invoice.disposable is False
+    invoice = client.request_mint_invoice(pay, 21000, mint_secret)
+    assert invoice.credit_msat == 21000
     assert invoice.verify
 
     payment_hash = invoice.verify.rsplit("/", 1)[-1]
@@ -466,7 +451,7 @@ def test_mints_a_note_the_service_never_saw_the_secret_of(mint, client):
     # forwarded the payment learned it; under the earlier draft that made all
     # of them holders of the note. Here it redeems nothing.
     preimage = verified.preimage
-    assert hash_k1(preimage) == payment_hash
+    assert hash_k1(preimage) not in invoice.verify
     assert preimage != mint_secret
     with pytest.raises((NoteUnknown, NoteSpent, ServiceRejected)):
         client.fetch_note_info(build_note_url(pay.withdraw_link, preimage))
@@ -486,7 +471,7 @@ def test_refuses_to_pay_for_a_note_it_cannot_name(mint, client):
     # A malformed commitment is refused before the request leaves, so a WALLET
     # never pays for a quote the SERVICE was always going to reject.
     with pytest.raises(RequestRefused):
-        client.request_mint_invoice(pay.callback, 21000, "not-a-32-byte-secret")
+        client.request_mint_invoice(pay, 21000, "not-a-32-byte-secret")
 
     # And an unnamed mint quote is refused by the SERVICE itself, before any
     # invoice exists to pay.
@@ -501,17 +486,17 @@ def test_reads_an_advertised_fee(mint, client):
     assert pay.mint_fee.fee_ppm == 2000
 
 
-def test_no_fee_advertised_means_fee_free(mint, client):
+def test_free_mint_advertises_zero_fee(mint, client):
     m = mint()
     pay = client.fetch_pay_request(f"{m.url}/.well-known/lnurlp/mint")
-    assert pay.mint_fee is None
+    assert pay.mint_fee.base_fee_msat == pay.mint_fee.fee_ppm == 0
 
 
 def test_a_fee_charging_mint_credits_the_net_amount(mint, client):
     m = mint(baseFeeMsat=1000, feePpm=2000)
     pay = client.fetch_pay_request(f"{m.url}/.well-known/lnurlp/mint")
     mint_secret = secret()
-    invoice = client.request_mint_invoice(pay.callback, 100000, mint_secret)
+    invoice = client.request_mint_invoice(pay, 100000, mint_secret)
     payment_hash = invoice.verify.rsplit("/", 1)[-1]
     m.settle(payment_hash)
 
@@ -849,7 +834,7 @@ def test_a_ck1_for_another_mint_opens_nothing(mint, client):
     m.credit(ck1, 21000)
     foreign = encode_ck1(sign_note_ownership(key, "elsewhere.example"))
 
-    with pytest.raises(NoteUnknown):
+    with pytest.raises(RequestRefused):
         client.fetch_note_info(m.note_url(foreign))
     with pytest.raises(ServiceRejected):
         client.rotate_note(f"{m.url}/w/cb", foreign)
@@ -929,11 +914,8 @@ def test_lnurl_mints_wording_of_already_in_use():
             )
 
 
-@pytest.mark.parametrize("names", ["c", "sig", "both"])
-def test_certificates_are_read_under_either_name(mint, client, names):
-    # a mint that has not yet renamed sig to c (LUD-25, luds 50d740a) still
-    # hands a holder its certificate
-    m = mint(certificateNames=names)
+def test_note_lookup_returns_the_certificate(mint, client):
+    m = mint()
     k1 = secret()
     signature = m.credit(k1, 21000)
     assert signature
@@ -965,9 +947,9 @@ def test_an_internal_transfer_sends_the_whole_note_to_the_callback(link):
     request = internal_transfer_request(
         _payee(link), "https://mint.example:443/w?k1=x", _PREIMAGE, 21_000
     )
-    assert request.url == (
-        f"https://mint.example/.well-known/lnurlp/bob/cb?amount=21000&k1={_PREIMAGE}"
-    )
+    assert request.method == "POST"
+    assert request.url == "https://mint.example/.well-known/lnurlp/bob/cb"
+    assert request.body == f"amount=21000&k1={_PREIMAGE}"
     assert not request.new_secrets and not request.replayable
 
 

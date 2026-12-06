@@ -266,12 +266,12 @@ def test_short_forms(case):
     assert bearer_cw1(case["k1Slot"]["hex"]) == case["k1Slot"]["sameAs"]
     for spend in (case["k1Slot"]["hex"], case["k1Slot"]["sameAs"]):
         assert note_id_of(spend) == case["Q"]
-    # either spelling of an output goes to the mint as p1
+    # either spelling of an output goes to the mint as p
     for output in (case["cp1Slot"]["hex"], case["cp1Slot"]["sameAs"]):
         request = rotate_request_with_hash(
             "https://mint.example/w/cb", case["k1Slot"]["hex"], output
         )
-        assert parse_qs(urlparse(request.url).query)["p1"] == [output]
+        assert parse_qs(request.body)["p"] == [output]
 
 
 def test_decoders_never_raise():

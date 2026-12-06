@@ -47,6 +47,7 @@ from .fees import (
     describe_mint_fee,
     format_fee_percent,
     gross_up_for_mint_fee,
+    parse_fees,
     parse_mint_fee,
 )
 from .note import (
@@ -234,6 +235,7 @@ __all__ = [
     "describe_mint_fee",
     "format_fee_percent",
     "gross_up_for_mint_fee",
+    "parse_fees",
     "parse_mint_fee",
     "build_note_info_url_by_hash",
     "build_note_url",

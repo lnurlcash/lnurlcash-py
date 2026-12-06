@@ -1,9 +1,9 @@
 """The protocol itself, with no I/O in it.
 
-Every operation is described as a :class:`Request` - a URL to GET, a function
+Every operation is described as a :class:`Request` - a method, URL and optional form body, a function
 to parse what comes back, and the fresh secrets that must survive if the
 answer is lost. The clients in :mod:`lnurlcash_kit.client` do nothing but
-perform the GET and hand the body to the parser, which is why the sync and
+send the request and hand the body to the parser, which is why the sync and
 async clients cannot drift apart in any way that matters.
 
 It also means a caller with its own HTTP stack - an aiohttp service, a
@@ -13,7 +13,7 @@ directly and never touch the clients at all.
 
 from __future__ import annotations
 
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from datetime import date
 from typing import Any, Callable
 from urllib.parse import parse_qsl, urlencode, urlparse, urlunparse
@@ -27,63 +27,44 @@ from .errors import (
     UnverifiableNote,
     classify_note_error,
 )
-from .fees import _MAX_SAFE_INT, MintFee, parse_mint_fee
+from .fees import _MAX_SAFE_INT, MintFee, apply_mint_fee, parse_fees
 from .bolt11 import decode_bolt11_amount_msat
-from .note import note_k1
-from .recoverable import decode_spend, is_cp1, verify_spend
+from .note import build_note_info_url_by_hash, note_k1
+from .recoverable import decode_cp1, decode_spend, is_cp1, note_id_of, note_lookup_of, verify_spend
 from .secrets import generate_note_secret, hash_k1, is_preimage
-from .spend import spend_domain_of
+from .spend import bearer_note_id, spend_domain_of
 from .urls import is_allowed_service_url
 
 
 @dataclass
 class Request:
-    """One GET, and everything needed to interpret its outcome."""
+    """One HTTP request and everything needed to interpret its outcome."""
 
     url: str
     parse: Callable[[Any], Any]
     #: fresh WALLET-generated bearer preimages this request disclosed the
     #: hashes of. If the outcome is unknown they may be the only copies of
     #: notes the SERVICE has already minted, so they must ride the failure out.
-    new_secrets: list[str] = field(default_factory=list)
-    #: whether a client may re-send this request when the transport loses its
-    #: answer. True for a rotate, split or merge, which LUD-25 requires a
-    #: SERVICE to answer as a replay of the original success ("Retrying a
-    #: mutation"). False for everything else, and for a melt above all: it
-    #: carries ``pr``, is paid out asynchronously, and has no replay guarantee,
-    #: so a second request could ask for a second payment.
+    new_secrets: list[str] = field(default_factory=list, repr=False)
+    #: Whether the same request may be retried after a lost answer.
     replayable: bool = False
+    method: str = "GET"
+    body: str | None = field(default=None, repr=False)
 
 
 @dataclass(frozen=True)
 class Policy:
-    """What this library insists a SERVICE does, rather than merely hopes.
+    """Certificates and mint signing keys required on protocol responses.
 
-    LUD-25 has a SERVICE certify every note it issues (a SHOULD), a bearer
-    note included, since every note now has a public ``Q``. This library goes
-    further for an output the caller named by ``cp1``: a rotate, split or
-    merge to one MUST come back with its ``cs1`` in ``c`` (``c2`` for a
-    split's change), because offline verification is the reason to name a
-    note that way, and nothing here turns it off. An output named by a bearer
-    note's hex ``h`` may come back uncertified, as it does from a mint with no
-    signer.
-
-    ``require_signatures`` demands a certificate for an output named by a
-    bearer ``h`` too. It is off by default to admit a mint with no signer.
-
-    ``require_mint_pubkey`` refuses a ``withdrawRequest`` that publishes no
-    valid ``mintPubkey``, the key every certificate verifies against. On by
-    default. Set it false only for a SERVICE that publishes none, knowing
-    that nothing it issues can then be checked offline.
+    The default requires a certificate for every output in a confirmed swap
+    and a compressed mint signing key on note lookups. The compatibility
+    option allows unsigned bearer outputs. A cp1 always requires a certificate.
     """
 
-    require_signatures: bool = False
+    require_signatures: bool = True
     require_mint_pubkey: bool = True
 
 
-#: What a caller gets without stating a policy: a ``cs1`` on every output
-#: named by ``cp1``, a ``mintPubkey`` on every ``withdrawRequest``, and an
-#: output named by a bearer ``h`` taken certified or not.
 DEFAULT_POLICY = Policy()
 
 
@@ -122,6 +103,8 @@ class WithdrawRequestInfo:
     #: :func:`~lnurlcash_kit.signature.verify_note_signature` is the check.
     #: None when the SERVICE sent none, as a mint with no signer does
     signature: str | None = None
+    fees: MintFee | None = None
+    pay_link: str | None = None
 
 
 @dataclass(frozen=True)
@@ -144,6 +127,8 @@ class NoteInfoByHash:
     #: as on :class:`WithdrawRequestInfo`: the note's cs1, which is what makes
     #: a lookup by cp1 enough to rebuild a verifiable note on restore
     signature: str | None = None
+    fees: MintFee | None = None
+    pay_link: str | None = None
 
 
 @dataclass(frozen=True)
@@ -214,9 +199,13 @@ class PayRequestInfo:
         comment capacity has nowhere to put the commitment.
         """
         return (
-            self.comment_allowed is not None
+            self.withdraw_link is not None
+            and self.comment_allowed is not None
             and self.comment_allowed >= MINT_COMMENT_LENGTH
         )
+
+    def is_lightning_address(self) -> bool:
+        return self.withdraw_link is not None and self.comment_allowed is None
 
 
 #: The comment capacity minting needs: a bearer note's ``h``, 32 bytes as
@@ -230,6 +219,7 @@ class InvoiceResult:
     verify: str | None = None
     #: LUD-11: absent MUST be read as True, so only an explicit False counts
     disposable: bool = True
+    credit_msat: int | None = None
 
 
 @dataclass(frozen=True)
@@ -339,19 +329,9 @@ def _optional_iso_date(value: Any) -> str | None:
     return value if parsed.isoformat() == value else None
 
 
-def _certificate_field(body: dict, name: str, legacy: str) -> Any:
-    """A certificate as LUD-25 names it (``c``, ``c2``). ``legacy`` (``sig``,
-    ``sig2``) is what earlier drafts and mints called it, and is still READ
-    when the current name is absent; nothing here sends it."""
-    value = body.get(name)
-    return value if value is not None else body.get(legacy)
-
-
 def _optional_signature(body: dict) -> str | None:
-    """An informational GET's ``c`` (or legacy ``sig``), or nothing. Display
-    and verification material only, so a SERVICE sending something that is not
-    a string gets it dropped rather than the whole response refused."""
-    value = _certificate_field(body, "c", "sig")
+    """Read the note certificate if the mint offered one."""
+    value = body.get("c")
     return value if isinstance(value, str) and value else None
 
 
@@ -367,119 +347,29 @@ def _reject_error(body: Any) -> None:
 # ---- the informational GET ----
 
 
-def _same_note(a: str, b: str, note_url: str) -> bool:
-    """Whether two k1s name one note at the mint ``note_url`` is on.
-
-    Exact spelling is preferred. A different spelling is the same note only
-    when both open the same ``Q`` there: one note may have several valid
-    spends (a short form and its cw1, another leaf, an older ck1), but a ck1
-    that does not verify for this mint names nothing a wallet should hold.
-    Anything that is no spend at all still has to match as text, as it
-    always did.
-    """
-    if a.strip().lower() == b.strip().lower():
-        return True
-    spend_a = verify_spend(a.strip().lower(), note_url)
-    spend_b = verify_spend(b.strip().lower(), note_url)
-    return (
-        spend_a is not None
-        and spend_b is not None
-        and spend_a.output_key == spend_b.output_key
-    )
-
-
 def note_info_request(url: str, policy: Policy = DEFAULT_POLICY) -> Request:
-    """LUD-03 step one. Never burns, rotates or alters the note.
-
-    The certificate (``c``, or legacy ``sig``) is stripped before the request:
-    it is only meaningful to a holder inspecting the note locally, since the SERVICE already knows what it
-    signed. ``k1`` and ``amount`` are left as they are.
-    """
-    parts = urlparse(url)
-    query = [(k, v) for k, v in parse_qsl(parts.query, keep_blank_values=True) if k not in ("c", "sig")]
-    request_url = urlunparse(parts._replace(query=urlencode(query)))
-    queried = note_k1(url)
+    """Resolve a spend locally and look up the note by its public reference."""
+    k1 = note_k1(url)
+    try:
+        spend = verify_spend(k1, spend_domain_of(url)) if k1 else None
+    except ProtocolError:
+        spend = None
+    lookup = note_lookup_of(k1) if spend is not None else None
+    if lookup is None:
+        raise RequestRefused("The note does not open at this mint.")
+    request = note_info_by_hash_request(url, lookup, policy)
 
     def parse(body: Any) -> WithdrawRequestInfo:
-        try:
-            _reject_error(body)
-        except ServiceRejected as err:
-            raise classify_note_error(err.reason) from None
-        if not isinstance(body, dict) or body.get("tag") != "withdrawRequest":
-            raise ProtocolError("Not a withdrawRequest (unexpected response).")
-        callback = body.get("callback")
-        k1 = body.get("k1")
-        if not isinstance(callback, str) or not isinstance(k1, str):
-            raise ProtocolError("Not a withdrawRequest (unexpected response).")
-        maximum, minimum = _withdraw_amounts(body)
-        # Spec MUST: the response's k1 is the echoed spend itself, never a
-        # derived or opaque id. A SERVICE returning something else for the k1
-        # it was queried with is non-compliant - or the note was rotated by
-        # somebody else, which matters more. "Something else" means another
-        # note, not another spelling of this one: see _same_note.
-        if queried and not _same_note(k1, queried, url):
-            raise ProtocolError(
-                "The service echoed back a different k1 than was queried - the "
-                "note may have been redeemed elsewhere, or the service isn't "
-                "spec-compliant."
-            )
-        mint_pubkey = body.get("mintPubkey")
-        # Separate from the shape check above, and separately worded: this
-        # response IS a withdrawRequest, it just describes a note nobody can
-        # check offline. Saying "not a withdrawRequest" would send a caller
-        # after the wrong fault.
-        if policy.require_mint_pubkey and not is_compressed_pubkey(mint_pubkey):
-            raise ProtocolError(
-                "This service publishes no mintPubkey, so its notes cannot be "
-                "verified offline (LUD-25 requires one)."
-                if mint_pubkey is None
-                else "This service published a mintPubkey that is not a "
-                "33-byte compressed secp256k1 key."
-            )
-        return WithdrawRequestInfo(
-            callback=callback,
-            k1=k1.lower(),
-            max_withdrawable=maximum,
-            min_withdrawable=minimum,
-            default_description=body.get("defaultDescription"),
-            mint_pubkey=mint_pubkey.strip().lower()
-            if isinstance(mint_pubkey, str)
-            else None,
-            signature=_optional_signature(body),
-        )
+        info = request.parse(body)
+        return WithdrawRequestInfo(k1=k1, **vars(info))
 
-    return Request(url=request_url, parse=parse)
+    return replace(request, parse=parse)
 
 
 def note_info_by_hash_request(
     withdraw_link: str, h: str, policy: Policy = DEFAULT_POLICY
 ) -> Request:
-    """The informational GET for a note named by its public name, a ``cp1``
-    or a bearer note's hex ``h``, so nothing spendable goes on the wire
-    (LUD-25, "Checking a note without exposing it").
-
-    What a restore walk uses: a walk queries a whole gap window of indices the
-    wallet has not minted into yet, and asking by secret would publish exactly
-    the secrets it is about to mint under.
-
-    A rejection means nothing on its own. An unknown note is answered as an
-    unknown ``k1`` is, and so is a note that was burned, so only a positive
-    answer is evidence.
-
-    Either spelling goes as ``p``: see
-    :func:`~lnurlcash_kit.note.build_note_info_url_by_hash`, and
-    :func:`~lnurlcash_kit.recoverable.note_lookup_of` for the right value to
-    pass for any note.
-
-    Differs from :func:`note_info_request` in exactly two places, both because
-    there was no secret in the request: ``k1`` is not required in the response,
-    and there is no echo to check. The shape, and ``mintPubkey`` under the
-    same ``require_mint_pubkey``, are enforced identically - a mint nobody can
-    verify against is no more acceptable when its note was looked up
-    privately.
-    """
-    from .note import build_note_info_url_by_hash
-
+    """Ask by a public output reference. The response carries no spend."""
     request_url = build_note_info_url_by_hash(withdraw_link, h)
 
     def parse(body: Any) -> NoteInfoByHash:
@@ -490,27 +380,30 @@ def note_info_by_hash_request(
         if not isinstance(body, dict) or body.get("tag") != "withdrawRequest":
             raise ProtocolError("Not a withdrawRequest (unexpected response).")
         callback = body.get("callback")
-        if not isinstance(callback, str):
-            raise ProtocolError("Not a withdrawRequest (unexpected response).")
+        if not isinstance(callback, str) or not callback:
+            raise ProtocolError("The withdrawRequest has no callback.")
         maximum, minimum = _withdraw_amounts(body)
-        mint_pubkey = body.get("mintPubkey")
+        cash = body.get("lnurlcash")
+        if not isinstance(cash, dict):
+            raise ProtocolError("The withdrawRequest has no lnurlcash object.")
+        mint_pubkey = cash.get("mintPubkey")
         if policy.require_mint_pubkey and not is_compressed_pubkey(mint_pubkey):
-            raise ProtocolError(
-                "This service publishes no mintPubkey, so its notes cannot be "
-                "verified offline (LUD-25 requires one)."
-                if mint_pubkey is None
-                else "This service published a mintPubkey that is not a "
-                "33-byte compressed secp256k1 key."
-            )
+            raise ProtocolError("The note has no valid lnurlcash.mintPubkey.")
+        fees = parse_fees(cash)
+        if fees is None:
+            raise ProtocolError("The note has no valid lnurlcash.fees.")
+        pay_link = body.get("payLink")
+        if not isinstance(pay_link, str) or not is_allowed_service_url(pay_link):
+            raise ProtocolError("The note has no valid payLink.")
         return NoteInfoByHash(
             callback=callback,
             max_withdrawable=maximum,
             min_withdrawable=minimum,
             default_description=body.get("defaultDescription"),
-            mint_pubkey=mint_pubkey.strip().lower()
-            if isinstance(mint_pubkey, str)
-            else None,
-            signature=_optional_signature(body),
+            mint_pubkey=mint_pubkey.strip().lower() if is_compressed_pubkey(mint_pubkey) else None,
+            signature=cash["c"] if isinstance(cash.get("c"), str) and cash["c"] else None,
+            fees=fees,
+            pay_link=pay_link,
         )
 
     return Request(url=request_url, parse=parse)
@@ -633,16 +526,14 @@ def _callback(callback: str, params: list[tuple[str, str]]) -> str:
 
 
 def melt_request(callback: str, k1: str, pr: str) -> Request:
-    """Burn a single note; the SERVICE pays ``pr`` of exactly its value. Merge
-    several notes first to melt them together - LUD-25 dropped multi-k1 melt.
+    """Melt one note using an invoice within its advertised bounds.
 
-    ``{"status":"OK"}`` means the payment is IN FLIGHT, not that the note is
-    spent. The SERVICE pays asynchronously and only finalises the burn once
-    the payment settles, restoring the note if it fails - so a melt failure is
-    never reported through this call, only observed as the note becoming
-    spendable again.
+    A confirmed request starts the payment. Poll its verification URL for
+    settlement or restoration of the original note.
     """
-    url = _callback(callback, [("k1", k1), ("pr", pr.strip())])
+    if decode_spend(k1) is None:
+        raise RequestRefused("A melt requires one valid spend.")
+    url = _callback(callback, [("k1", k1.strip()), ("pr", pr.strip())])
 
     def parse(body: Any) -> MeltResult:
         ok = _parse_success(body)
@@ -651,7 +542,7 @@ def melt_request(callback: str, k1: str, pr: str) -> Request:
             verify=ok.get("verify") if isinstance(ok.get("verify"), str) else None,
         )
 
-    return Request(url=url, parse=parse)
+    return Request(url=url, parse=parse, replayable=True)
 
 
 def internal_transfer_request(
@@ -674,8 +565,9 @@ def internal_transfer_request(
     """
     try:
         same_mint = (
-            pay_request.withdraw_link is not None
+            pay_request.is_lightning_address()
             and spend_domain_of(pay_request.withdraw_link) == spend_domain_of(note_domain)
+            and spend_domain_of(pay_request.callback) == spend_domain_of(note_domain)
         )
     except ProtocolError:
         same_mint = False
@@ -695,8 +587,10 @@ def internal_transfer_request(
         )
     if decode_spend(k1) is None:
         raise RequestRefused("That k1 is no spend.")
-    url = _callback(pay_request.callback, [("amount", str(amount_msat)), ("k1", k1.strip())])
-    return Request(url=url, parse=parse_internal_transfer)
+    if not is_allowed_service_url(pay_request.callback):
+        raise RequestRefused("The service provided an invalid callback URL.")
+    body = urlencode([("amount", str(amount_msat)), ("k1", k1.strip())])
+    return Request(url=pay_request.callback, parse=parse_internal_transfer, method="POST", body=body)
 
 
 def parse_internal_transfer(body: Any) -> None:
@@ -705,36 +599,64 @@ def parse_internal_transfer(body: Any) -> None:
     _parse_success(body)
 
 
-def _output_param(value: str, which: int) -> tuple[str, str]:
-    """An output goes as ``p1``, or ``p2`` for a split's change, as LUD-25
-    spells them, whether it is a cp1 or a bearer note's hex ``h`` (its cp1
-    short form). Mints from before the rename also read ``h`` and ``h2``, but
-    every current one reads ``p1`` and ``p2`` for both. The value itself goes
-    out as given, so a retry is byte-identical to the request it repeats.
-    """
-    return (f"p{which}", value)
+def swap_request_with_outputs(
+    callback: str,
+    k1s: list[str],
+    outputs: list[str],
+    amounts_msat: list[int],
+    policy: Policy = DEFAULT_POLICY,
+) -> Request:
+    """Build a form-encoded swap. The final output receives the remainder."""
+    if not is_allowed_service_url(callback):
+        raise RequestRefused("The service provided an invalid callback URL.")
+    if not k1s or not outputs or len(amounts_msat) != len(outputs) - 1:
+        raise RequestRefused("A swap needs spends and exactly one fewer amount than output.")
+    if any(_msat(amount) in (None, 0) for amount in amounts_msat):
+        raise RequestRefused("Every swap amount must be positive whole millisatoshis.")
+    spends = [k1.strip() for k1 in k1s]
+    ids = {note_id_of(k1) for k1 in spends}
+    if None in ids or len(ids) != len(spends):
+        raise RequestRefused("Every k1 must open a distinct note.")
+    named = [output.strip() for output in outputs]
+    keys = set()
+    for output in named:
+        if is_preimage(output):
+            key = bearer_note_id(output)
+        else:
+            decoded = decode_cp1(output.lower())
+            if decoded is None:
+                raise RequestRefused("Every output must be a cp1 or a bearer hash.")
+            key = decoded.hex()
+        keys.add(key)
+    if len(keys) != len(named):
+        raise RequestRefused("Every output must name a distinct note.")
+    params = [("k1", k1) for k1 in spends]
+    for index, output in enumerate(named):
+        params.append(("p", output))
+        if index < len(amounts_msat):
+            params.append(("amount", str(amounts_msat[index])))
+
+    def parse(body: Any) -> tuple[str | None, ...]:
+        certificates = _parse_success(body).get("c")
+        if not isinstance(certificates, list):
+            certificates = []
+        return tuple(
+            _require_signature(
+                certificates[index] if index < len(certificates) else None,
+                policy, f"swap output {index + 1}", output,
+            )
+            for index, output in enumerate(named)
+        )
+
+    return Request(
+        url=callback, parse=parse, replayable=True, method="POST", body=urlencode(params)
+    )
 
 
 def rotate_request_with_hash(
     callback: str, k1: str, h: str, policy: Policy = DEFAULT_POLICY
 ) -> Request:
-    """Rotate ``k1`` into an output the caller names: a bearer note's hex
-    ``h``, or a ``cp1``.
-
-    An output named by ``cp1`` that comes back without its ``cs1`` raises
-    :class:`~lnurlcash_kit.errors.UnverifiableNote` whatever the policy says.
-    One named by a bearer ``h`` returns ``signature`` None from a mint with
-    no signer, unless the policy's ``require_signatures`` demands one.
-    """
-    url = _callback(callback, [("k1", k1), _output_param(h, 1)])
-
-    def parse(body: Any) -> MutationResult:
-        ok = _parse_success(body)
-        return MutationResult(
-            signature=_require_signature(_certificate_field(ok, "c", "sig"), policy, "rotate", h)
-        )
-
-    return Request(url=url, parse=parse, replayable=True)
+    return merge_request_with_hash(callback, [k1], h, policy)
 
 
 def split_request_with_hash(
@@ -745,43 +667,23 @@ def split_request_with_hash(
     h2: str,
     policy: Policy = DEFAULT_POLICY,
 ) -> Request:
-    """Split into ``amount_msat`` at ``h`` and the change at ``h2``, each a
-    bearer ``h`` or a ``cp1``. Each output is owed what its naming is owed,
-    exactly as in :func:`rotate_request_with_hash`: a ``cp1`` change without
-    ``c2`` raises, a bearer change without one is taken as it is."""
-    url = _callback(
-        callback,
-        [("k1", k1) for k1 in k1s]
-        + [("amount", str(amount_msat)), _output_param(h, 1), _output_param(h2, 2)],
-    )
+    request = swap_request_with_outputs(callback, k1s, [h, h2], [amount_msat], policy)
 
     def parse(body: Any) -> MutationResult:
-        ok = _parse_success(body)
-        # Both outputs of a split are notes, and each is owed what its kind
-        # is owed: a cp1 change is no lesser note than a cp1 first output.
-        # Checked in output order so the message names the one missing.
-        return MutationResult(
-            signature=_require_signature(_certificate_field(ok, "c", "sig"), policy, "split", h),
-            change_signature=_require_signature(
-                _certificate_field(ok, "c2", "sig2"), policy, "split's change", h2
-            ),
-        )
+        return MutationResult(*request.parse(body))
 
-    return Request(url=url, parse=parse, replayable=True)
+    return replace(request, parse=parse)
 
 
 def merge_request_with_hash(
     callback: str, k1s: list[str], h: str, policy: Policy = DEFAULT_POLICY
 ) -> Request:
-    url = _callback(callback, [("k1", k1) for k1 in k1s] + [_output_param(h, 1)])
+    request = swap_request_with_outputs(callback, k1s, [h], [], policy)
 
     def parse(body: Any) -> MutationResult:
-        ok = _parse_success(body)
-        return MutationResult(
-            signature=_require_signature(_certificate_field(ok, "c", "sig"), policy, "merge", h)
-        )
+        return MutationResult(*request.parse(body))
 
-    return Request(url=url, parse=parse, replayable=True)
+    return replace(request, parse=parse)
 
 
 # ---- the generating variants ----
@@ -809,7 +711,7 @@ def rotate_request(
         result = inner.parse(body)
         return RotateResult(k1=fresh, signature=result.signature)
 
-    return Request(url=inner.url, parse=parse, new_secrets=[fresh], replayable=True)
+    return replace(inner, parse=parse, new_secrets=[fresh])
 
 
 def split_request(
@@ -834,9 +736,7 @@ def split_request(
             change_signature=result.change_signature,
         )
 
-    return Request(
-        url=inner.url, parse=parse, new_secrets=[fresh, change], replayable=True
-    )
+    return replace(inner, parse=parse, new_secrets=[fresh, change])
 
 
 def merge_request(
@@ -852,7 +752,7 @@ def merge_request(
         result = inner.parse(body)
         return RotateResult(k1=fresh, signature=result.signature)
 
-    return Request(url=inner.url, parse=parse, new_secrets=[fresh], replayable=True)
+    return replace(inner, parse=parse, new_secrets=[fresh])
 
 
 # ---- minting ----
@@ -868,36 +768,32 @@ def pay_request_request(url: str) -> Request:
         ):
             raise ProtocolError("Not a payRequest (unexpected response).")
         metadata = body.get("metadata")
-        # A withdrawLink that is present but not a string is a broken mint,
-        # not a mint without one. Reading it as absent would send the caller
-        # down the well-known fallback and quietly mint against the wrong
-        # endpoint.
-        withdraw_link = body.get("withdrawLink")
-        if withdraw_link is not None and not isinstance(withdraw_link, str):
-            raise ProtocolError("The mint's payRequest has an invalid withdrawLink.")
-        comment_allowed = body.get("commentAllowed")
-        if not isinstance(comment_allowed, int) or isinstance(comment_allowed, bool):
-            comment_allowed = None
+        cash = body.get("lnurlcash")
+        withdraw_link = mint_pubkey = fee = None
+        if isinstance(cash, dict):
+            withdraw_link = cash.get("withdrawLink")
+            if not isinstance(withdraw_link, str) or not withdraw_link:
+                raise ProtocolError("The payRequest has no valid lnurlcash.withdrawLink.")
+            mint_pubkey = cash.get("mintPubkey")
+            fee = parse_fees(cash)
+        elif "withdrawLink" in body:
+            raise ProtocolError("The payRequest uses the old top-level withdrawLink.")
+        comment_allowed = _msat(body.get("commentAllowed"))
+        if withdraw_link and comment_allowed is not None and comment_allowed < MINT_COMMENT_LENGTH:
+            raise ProtocolError("The mint offers no room for the required output commitment.")
         info = PayRequestInfo(
             callback=body["callback"],
-            min_sendable=body.get("minSendable", 0),
-            max_sendable=body.get("maxSendable", 0),
+            min_sendable=_msat(body.get("minSendable")) or 0,
+            max_sendable=_msat(body.get("maxSendable")) or 0,
             metadata=metadata if isinstance(metadata, str) else "",
             withdraw_link=withdraw_link,
-            mint_pubkey=body.get("mintPubkey"),
-            mint_fee=parse_mint_fee(metadata) if isinstance(metadata, str) else None,
+            mint_pubkey=mint_pubkey.strip().lower() if is_compressed_pubkey(mint_pubkey) else None,
+            mint_fee=fee,
             comment_allowed=comment_allowed,
             mint_to_hash=body.get("mintToHash") is True,
         )
-        # LUD-25: minting is comment-bound. A payRequest that advertises a
-        # withdrawLink but no room for the 64-character commitment is offering
-        # something it cannot deliver, and the failure would otherwise land
-        # after the caller had already paid.
-        if info.withdraw_link is not None and not info.names_mint_output():
-            raise ProtocolError(
-                "This mint offers no room for the required output commitment "
-                "- it cannot mint."
-            )
+        if info.names_mint_output() and (info.mint_pubkey is None or fee is None):
+            raise ProtocolError("The mint must advertise a valid signing key and fees.")
         return info
 
     return Request(url=url, parse=parse)
@@ -928,75 +824,49 @@ def invoice_request(pay_callback: str, amount_msat: int) -> Request:
             pr=body["pr"],
             verify=body.get("verify") if isinstance(body.get("verify"), str) else None,
             disposable=body.get("disposable") is not False,
+            credit_msat=_msat(body["lnurlcash"].get("credit"))
+            if isinstance(body.get("lnurlcash"), dict) else None,
         )
 
     return Request(url=url, parse=parse)
 
 
 def mint_invoice_request_with_hash(
-    pay_callback: str, amount_msat: int, h: str
+    pay_request: PayRequestInfo, amount_msat: int, h: str
 ) -> Request:
-    """Ask for a mint invoice, naming the note it will credit: a bearer
-    note's ``h = sha256(preimage)`` for a preimage only the WALLET holds, or a
-    ``cp1``.
-
-    LUD-25 carries the name as a mandatory LUD-12 ``comment``; for a hex
-    ``h``, the ``h`` parameter repeats the identical value for SERVICEs that
-    took the parameter form first. It is never an alternative to the comment.
-
-    The SERVICE learns a public name and nothing else, so the payment
-    preimage is settlement proof only - it can never redeem the note. That is
-    the whole point: a payment preimage propagates to every routing node that
-    forwards the payment, and a note keyed by one is a note they can all
-    spend.
-
-    A ``cp1`` goes as the comment alone: the ``h`` parameter is a hash-only
-    extension, and a mint may refuse a key under it. One whose key is not a
-    curve point is refused here, before anything is paid into a note nobody
-    could ever spend.
-    """
-    # lowercase for the same reason a note's k1 is normalised: it is bytes,
-    # not text, and a SERVICE storing notes under what it was given should be
-    # given one spelling of it
+    """Request an invoice that quotes the credited value for a public output."""
+    fee = pay_request.mint_fee
+    if not pay_request.names_mint_output() or fee is None:
+        raise RequestRefused("The payRequest must advertise minting and a valid fee schedule.")
+    if _msat(amount_msat) is None or not pay_request.min_sendable <= amount_msat <= pay_request.max_sendable:
+        raise RequestRefused("The amount is outside the mint's advertised range.")
+    if apply_mint_fee(amount_msat, fee) < 1000:
+        raise RequestRefused("The amount after fees must be at least 1000 msat.")
     h = h.strip().lower()
-    if is_cp1(h):
-        params = [("amount", str(amount_msat)), ("comment", h)]
-    elif is_preimage(h):
-        params = [("amount", str(amount_msat)), ("comment", h), ("h", h)]
-    else:
-        # Refused here rather than sent, so a WALLET never pays for a quote
-        # the SERVICE was always going to reject.
-        raise RequestRefused(
-            "An output must be a bearer note's 32-byte hex h or a cp1 naming a "
-            "curve point - no invoice was requested."
-        )
-    # The response shape is an ordinary LUD-06 invoice; reuse its parser
-    # rather than restating it.
-    inner = invoice_request(pay_callback, amount_msat)
-    return Request(url=_with_params(pay_callback, params), parse=inner.parse)
+    if not (is_cp1(h) or is_preimage(h)):
+        raise RequestRefused("An output must be a 32-byte bearer hash or a valid cp1.")
+    inner = invoice_request(pay_request.callback, amount_msat)
+
+    def parse(body: Any) -> InvoiceResult:
+        invoice = inner.parse(body)
+        if invoice.credit_msat is None or invoice.credit_msat < apply_mint_fee(amount_msat, fee):
+            raise ProtocolError("The mint invoice must quote at least the credit its advertised fees give.")
+        return invoice
+
+    params = [("comment", h)]
+    if is_preimage(h):
+        params.append(("h", h))
+    return replace(inner, url=_with_params(inner.url, params), parse=parse)
 
 
 def mint_invoice_request(
-    pay_callback: str, amount_msat: int, mint_secret: str
+    pay_request: PayRequestInfo, amount_msat: int, mint_secret: str
 ) -> Request:
-    """:func:`mint_invoice_request_with_hash`, from the secret itself.
-
-    The secret comes back on :attr:`Request.new_secrets`. **Persist it before
-    paying the invoice this returns.** Paying for a note and then losing its
-    secret is the one way the comment-bound scheme is worse than the preimage
-    one it replaced, and persisting first removes it entirely.
-    """
-    # Checked before hashing, so a malformed secret is RequestRefused - the
-    # caller's own input, nothing sent - rather than an error that accuses the
-    # SERVICE of a broken response it never sent.
+    """Mint an invoice into a caller-held secret. Persist it before paying."""
     if not is_preimage(mint_secret):
-        raise RequestRefused(
-            "A note secret must be 32 bytes of hex - no invoice was requested."
-        )
-    inner = mint_invoice_request_with_hash(
-        pay_callback, amount_msat, hash_k1(mint_secret)
-    )
-    return Request(url=inner.url, parse=inner.parse, new_secrets=[mint_secret])
+        raise RequestRefused("A note secret must be 32 bytes of hex.")
+    request = mint_invoice_request_with_hash(pay_request, amount_msat, hash_k1(mint_secret))
+    return replace(request, new_secrets=[mint_secret])
 
 
 def verify_request(verify_url: str) -> Request:
@@ -1025,3 +895,18 @@ def verify_request(verify_url: str) -> Request:
         )
 
     return Request(url=verify_url, parse=parse)
+
+
+def melt_verify_request(verify_url: str) -> Request:
+    """Poll a melt's opaque verification URL for its settlement state."""
+    inner = verify_request(verify_url)
+
+    def parse(body: Any) -> str:
+        if isinstance(body, dict) and body.get("status") == "ERROR":
+            reason = body.get("reason")
+            if isinstance(reason, str) and reason.strip().lower() == "rate limited":
+                return inner.parse(body)
+            return "failed"
+        return "settled" if inner.parse(body).settled else "in_flight"
+
+    return replace(inner, parse=parse)

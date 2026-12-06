@@ -1,12 +1,6 @@
-"""LUD-25 mint fees (optional), and LUD-26's address fee.
+"""LUD-25 mint fees from the structured lnurlcash response.
 
-A SERVICE signals what it withholds on minting with a
-``Mint fees: <base_fee_msat>,<fee_ppm>`` token anywhere in its payRequest's
-``text/plain`` metadata entry, so a WALLET can warn the payer up front that the
-note they end up holding is worth less than the invoice they paid. The values
-are plain base-10 integers separated by commas, ending at whitespace or the end
-of the entry. A third value is LUD-26's address fee, what registering one
-Lightning Address costs. A SERVICE without the token is fee-free, not unknown.
+The legacy metadata parser remains available for older mints.
 """
 
 from __future__ import annotations
@@ -88,6 +82,19 @@ def parse_mint_fee(metadata: str) -> MintFee | None:
             return None
         return fee
     return None
+
+
+def parse_fees(lnurlcash: object) -> MintFee | None:
+    """Read the required fee schedule from an LNURLcash object."""
+    fees = lnurlcash.get("fees") if isinstance(lnurlcash, dict) else None
+    if not isinstance(fees, dict):
+        return None
+    base, ppm = fees.get("base_msat"), fees.get("ppm")
+    if type(base) is not int or not 0 <= base <= _MAX_SAFE_INT:
+        return None
+    if type(ppm) is not int or not 0 <= ppm < 1_000_000:
+        return None
+    return MintFee(base, ppm)
 
 
 def _proportional(gross_msat: int, fee_ppm: int) -> int:

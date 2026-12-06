@@ -17,6 +17,8 @@ import pytest
 from coincurve import PrivateKey
 
 from conftest import load_vectors
+from lnurlcash_kit.fees import MintFee
+from lnurlcash_kit.protocol import PayRequestInfo
 from lnurlcash_kit import (
     Certification,
     Cs1,
@@ -308,49 +310,28 @@ def test_a_note_url_may_carry_a_ck1_but_not_a_cp1(notes, cert):
     assert resolve_note_input(f"https://mint.example/w?k1={a['cp1']}&amount=1000") is None
 
 
-def _echoing(part2: dict, k1: str) -> dict:
-    """An informational GET's answer, echoing ``k1``."""
+def _lookup_response(part2: dict, value: int = 21000) -> dict:
     return {
         "tag": "withdrawRequest",
         "callback": CB,
-        "k1": k1,
-        "maxWithdrawable": 21000,
-        "mintPubkey": part2["mint"]["mintPubkey"],
+        "payLink": "https://mint.example/p",
+        "maxWithdrawable": value,
+        "lnurlcash": {
+            "mintPubkey": part2["mint"]["mintPubkey"],
+            "fees": {"base_msat": 0, "ppm": 0},
+        },
     }
 
 
-def test_a_mint_echoing_another_spelling_of_the_same_note_is_believed(part2, notes):
-    # Asked with a's ck1, the mint echoes a's legacy ck1. That proves the same
-    # key, so it names the same note, and refusing it would report a live note
-    # as redeemed elsewhere.
+def test_a_spend_lookup_uses_the_public_key_and_preserves_the_local_spend(part2, notes):
     a = notes[0]
-    legacy = legacy_ck1(a["noteSecretKey"])
     request = note_info_request(f"https://mint.example/w?k1={a['ck1']}&amount=21000")
-    info = request.parse(_echoing(part2, legacy))
-    assert note_id_of(info.k1) == a["notePubkey"]
+    assert query(request.url) == {"p": [a["cp1"]]}
+    body = _lookup_response(part2)
+    body["k1"] = notes[1]["ck1"]
+    info = request.parse(body)
+    assert info.k1 == a["ck1"]
     assert info.max_withdrawable == 21000
-
-
-@pytest.mark.parametrize("make", [raw_message_ck1, digest_message_ck1], ids=["raw", "sha256"])
-def test_a_mint_echoing_an_older_ck1_for_the_same_note_is_believed(part2, notes, make):
-    a = notes[0]
-    older = encode_ck1(make(bytes.fromhex(a["noteSecretKey"])))
-    request = note_info_request(f"https://mint.example/w?k1={a['ck1']}&amount=21000")
-    info = request.parse(_echoing(part2, older))
-    assert note_id_of(info.k1) == a["notePubkey"]
-
-
-def test_a_mint_echoing_a_different_notes_ck1_is_still_refused(part2, notes):
-    # the check exists for exactly this: a different note, however well formed
-    a, b = notes[0], notes[1]
-    request = note_info_request(f"https://mint.example/w?k1={a['ck1']}&amount=21000")
-    with pytest.raises(ProtocolError, match="different k1"):
-        request.parse(_echoing(part2, b["ck1"]))
-    # and the right key under a signature that opens nothing is not the note
-    forged = bytearray(decode_ck1(a["ck1"]))
-    forged[40] ^= 0xFF
-    with pytest.raises(ProtocolError, match="different k1"):
-        request.parse(_echoing(part2, encode_ck1(bytes(forged))))
 
 
 def test_every_note_is_looked_up_by_p(notes):
@@ -369,16 +350,9 @@ def test_a_lookup_by_cp1_brings_back_a_certificate_that_verifies(part2, notes, c
     a = notes[0]
     request = note_info_by_hash_request("https://mint.example/w", note_lookup_of(a["ck1"]))
     assert query(request.url) == {"p": [a["cp1"]]}
-    info = request.parse(
-        {
-            "tag": "withdrawRequest",
-            "callback": CB,
-            "minWithdrawable": cert["amountMsat"],
-            "maxWithdrawable": cert["amountMsat"],
-            "mintPubkey": part2["mint"]["mintPubkey"],
-            "c": cert["cs1"],
-        }
-    )
+    response = _lookup_response(part2, cert["amountMsat"])
+    response["lnurlcash"]["c"] = cert["cs1"]
+    info = request.parse(response)
     assert info.signature == cert["cs1"]
     assert (
         verify_note_signature(
@@ -391,38 +365,35 @@ def test_a_lookup_by_cp1_brings_back_a_certificate_that_verifies(part2, notes, c
 # ---- mutations ----
 
 
-def test_rotate_a_ck1_into_a_cp1_sent_as_p1(notes, cert):
+def test_rotate_a_ck1_into_a_cp1_sent_as_p(notes, cert):
     a, b = notes[0], notes[1]
     request = rotate_request_with_hash(CB, a["ck1"], b["cp1"])
-    assert query(request.url) == {"k1": [a["ck1"]], "p1": [b["cp1"]]}
+    assert request.method == "POST" and not query(request.url)
+    assert parse_qs(request.body) == {"k1": [a["ck1"]], "p": [b["cp1"]]}
     assert request.replayable is True
-    assert request.parse({"status": "OK", "c": cert["cs1"]}).signature == cert["cs1"]
+    assert request.parse({"status": "OK", "c": [cert["cs1"]]}).signature == cert["cs1"]
 
 
-def test_a_bearer_output_goes_as_p1_too(notes):
+def test_a_bearer_output_goes_as_p_too(notes):
     # a bearer note's h is the cp1 slot's short form
     request = rotate_request_with_hash(CB, notes[0]["ck1"], hash_k1(K1))
-    assert query(request.url) == {"k1": [notes[0]["ck1"]], "p1": [hash_k1(K1)]}
+    assert request.method == "POST" and not query(request.url)
+    assert parse_qs(request.body) == {"k1": [notes[0]["ck1"]], "p": [hash_k1(K1)]}
 
 
-def test_split_names_both_outputs_p1_and_p2_whatever_they_are(notes):
+def test_split_names_both_outputs_in_form_order(notes):
     a, b, c = notes[0], notes[1], notes[2]
-    mixed = query(split_request_with_hash(CB, [a["ck1"]], 5000, b["cp1"], hash_k1(K1)).url)
-    assert mixed == {
-        "k1": [a["ck1"]],
-        "amount": ["5000"],
-        "p1": [b["cp1"]],
-        "p2": [hash_k1(K1)],
-    }
-    keys = query(split_request_with_hash(CB, [a["ck1"]], 5000, b["cp1"], c["cp1"]).url)
-    assert keys["p1"] == [b["cp1"]] and keys["p2"] == [c["cp1"]]
-    assert "h" not in keys and "h2" not in keys
+    mixed = split_request_with_hash(CB, [a["ck1"]], 5000, b["cp1"], hash_k1(K1))
+    assert parse_qs(mixed.body) == {"k1": [a["ck1"]], "amount": ["5000"], "p": [b["cp1"], hash_k1(K1)]}
+    keys = split_request_with_hash(CB, [a["ck1"]], 5000, b["cp1"], c["cp1"])
+    assert parse_qs(keys.body)["p"] == [b["cp1"], c["cp1"]]
 
 
 def test_one_merge_takes_a_part1_secret_and_a_part2_note(notes):
     a, c = notes[0], notes[2]
     request = merge_request_with_hash(CB, [K1, a["ck1"]], c["cp1"])
-    assert query(request.url) == {"k1": [K1, a["ck1"]], "p1": [c["cp1"]]}
+    assert request.method == "POST" and not query(request.url)
+    assert parse_qs(request.body) == {"k1": [K1, a["ck1"]], "p": [c["cp1"]]}
 
 
 # What each output is owed. LUD-25 has a mint certify every note (a SHOULD).
@@ -465,7 +436,7 @@ def test_an_uncertified_cp1_output_is_unverifiable_whatever_the_policy(notes, po
 
 
 @pytest.mark.parametrize("policy", _EVERY_POLICY, ids=repr)
-def test_a_cp1_change_without_c2_is_unverifiable_whatever_the_policy(
+def test_a_cp1_change_without_its_certificate_is_is_unverifiable_whatever_the_policy(
     notes, cert, policy
 ):
     a, b, c = notes[0], notes[1], notes[2]
@@ -475,21 +446,21 @@ def test_a_cp1_change_without_c2_is_unverifiable_whatever_the_policy(
         policy=policy,
     )
     with pytest.raises(UnverifiableNote):
-        behind_a_hash.parse({"status": "OK", "c": _PART1_SIG})
+        behind_a_hash.parse({"status": "OK", "c": [_PART1_SIG]})
     both_keys = _with_policy(
         split_request_with_hash, CB, [a["ck1"]], 5000, b["cp1"], c["cp1"],
         policy=policy,
     )
     with pytest.raises(UnverifiableNote):
-        both_keys.parse({"status": "OK", "c": cert["cs1"]})
-    certified = both_keys.parse({"status": "OK", "c": cert["cs1"], "c2": cert["cs1"]})
+        both_keys.parse({"status": "OK", "c": [cert["cs1"]]})
+    certified = both_keys.parse({"status": "OK", "c": [cert["cs1"], cert["cs1"]]})
     assert certified.signature == certified.change_signature == cert["cs1"]
 
 
-def test_a_hash_change_beside_a_certified_cp1_is_a_plain_note(notes, cert):
+def test_a_hash_change_requires_a_certificate_unless_explicitly_allowed(notes, cert):
     a, b = notes[0], notes[1]
-    request = split_request_with_hash(CB, [a["ck1"]], 5000, b["cp1"], hash_k1(K1))
-    result = request.parse({"status": "OK", "c": cert["cs1"]})
+    request = split_request_with_hash(CB, [a["ck1"]], 5000, b["cp1"], hash_k1(K1), Policy(require_signatures=False))
+    result = request.parse({"status": "OK", "c": [cert["cs1"]]})
     assert result.signature == cert["cs1"]
     assert result.change_signature is None
     # unless the caller asks for the Part 1 signature over the hash
@@ -497,7 +468,7 @@ def test_a_hash_change_beside_a_certified_cp1_is_a_plain_note(notes, cert):
         CB, [a["ck1"]], 5000, b["cp1"], hash_k1(K1), Policy(require_signatures=True)
     )
     with pytest.raises(UnverifiableNote):
-        strict.parse({"status": "OK", "c": cert["cs1"]})
+        strict.parse({"status": "OK", "c": [cert["cs1"]]})
 
 
 def test_an_uncertified_cp1_hands_back_nothing_it_never_held(notes):
@@ -522,29 +493,38 @@ def test_a_ck1_melts_like_any_k1(notes):
 
 def test_the_client_sends_a_ck1_and_a_cp1_exactly_as_built(notes, cert):
     a, b = notes[0], notes[1]
-    seen: list[httpx.URL] = []
+    seen: list[httpx.Request] = []
 
     def answer(request: httpx.Request) -> httpx.Response:
-        seen.append(request.url)
-        return httpx.Response(200, json={"status": "OK", "c": cert["cs1"]})
+        seen.append(request)
+        return httpx.Response(200, json={"status": "OK", "c": [cert["cs1"]]})
 
     with httpx.Client(transport=httpx.MockTransport(answer)) as http:
         result = LnurlcashClient(client=http).rotate_note_with_hash(CB, a["ck1"], b["cp1"])
     assert result.signature == cert["cs1"]
-    assert [str(url) for url in seen] == [rotate_request_with_hash(CB, a["ck1"], b["cp1"]).url]
+    expected = rotate_request_with_hash(CB, a["ck1"], b["cp1"])
+    assert [(r.method, str(r.url), r.content.decode()) for r in seen] == [
+        ("POST", expected.url, expected.body)
+    ]
 
 
 # ---- minting to a key ----
 
 
+_PAY_REQUEST = PayRequestInfo(
+    PAY_CB, 1000, 100_000, "[]", withdraw_link="https://mint.example/w",
+    mint_fee=MintFee(0, 0), comment_allowed=64,
+)
+
+
 def test_a_cp1_is_minted_to_as_the_comment_alone(notes):
     a = notes[0]
-    request = mint_invoice_request_with_hash(PAY_CB, 21000, a["cp1"].upper())
+    request = mint_invoice_request_with_hash(_PAY_REQUEST, 21000, a["cp1"].upper())
     assert query(request.url) == {"amount": ["21000"], "comment": [a["cp1"]]}
 
 
 def test_a_hash_is_minted_to_as_comment_and_h_as_before():
-    request = mint_invoice_request_with_hash(PAY_CB, 21000, hash_k1(K1))
+    request = mint_invoice_request_with_hash(_PAY_REQUEST, 21000, hash_k1(K1))
     assert query(request.url) == {
         "amount": ["21000"],
         "comment": [hash_k1(K1)],
@@ -556,7 +536,7 @@ def test_anything_else_is_refused_before_an_invoice_is_asked_for(notes, cert):
     # a ck1 above all: minting to the bearer secret would publish it
     for bad in [notes[0]["ck1"], cert["cs1"], "cx1", ""]:
         with pytest.raises(RequestRefused):
-            mint_invoice_request_with_hash(PAY_CB, 21000, bad)
+            mint_invoice_request_with_hash(_PAY_REQUEST, 21000, bad)
 
 
 # ---- the encodings ----
@@ -579,7 +559,7 @@ def test_an_off_curve_cp1_names_no_note():
     off_curve = encode_cp1((5).to_bytes(32, "big"))
     assert decode_cp1(off_curve) is None and not is_cp1(off_curve)
     with pytest.raises(RequestRefused):
-        mint_invoice_request_with_hash(PAY_CB, 21000, off_curve)
+        mint_invoice_request_with_hash(_PAY_REQUEST, 21000, off_curve)
 
 
 def test_no_90_character_limit(notes, cert, part2):
@@ -645,8 +625,8 @@ def test_encoders_refuse_a_payload_of_the_wrong_length():
 @pytest.mark.parametrize("amount", [0, 1, 99, 100, 21_000, 2**63 - 1])
 def test_amount_bearing_cs1_boundaries(amount):
     signature = bytes(65)
-    encoded = encode_cs1_with_amount(amount, signature)
-    assert decode_cs1_with_amount(encoded) == Cs1(amount, signature)
+    encoded = encode_cs1_with_amount(amount, signature, 1800000000)
+    assert decode_cs1_with_amount(encoded) == Cs1(amount, signature, 1800000000)
 
 
 @pytest.mark.parametrize("amount", [-1, 1.0, True, None])
@@ -959,12 +939,12 @@ def test_a_cx1_round_trips(part2):
 # ---- the sig -> c rename ----
 
 
-def test_the_legacy_sig_names_are_still_read_and_c_wins(notes, cert):
+def test_a_split_requires_certificates_in_output_order(notes, cert):
     a, b, c = notes[0], notes[1], notes[2]
     split = split_request_with_hash(CB, [a["ck1"]], 5000, b["cp1"], c["cp1"])
-    legacy = split.parse({"status": "OK", "sig": cert["cs1"], "sig2": cert["cs1"]})
-    assert legacy.signature == legacy.change_signature == cert["cs1"]
-    current = split.parse({"status": "OK", "c": cert["cs1"], "c2": cert["cs1"], "sig": "x"})
+    with pytest.raises(UnverifiableNote):
+        split.parse({"status": "OK", "sig": cert["cs1"], "sig2": cert["cs1"]})
+    current = split.parse({"status": "OK", "c": [cert["cs1"], cert["cs1"]], "sig": "x"})
     assert current.signature == current.change_signature == cert["cs1"]
 
 
