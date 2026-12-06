@@ -2,7 +2,7 @@
 
 Everything about the protocol lives in :mod:`lnurlcash_kit.protocol`, so the
 sync and async paths cannot disagree about what a response means. What lives
-here is the part that genuinely differs: performing the GET, and classifying
+here is the part that genuinely differs: performing the HTTP request, and classifying
 its failure by whether the request could have been processed.
 """
 
@@ -65,21 +65,10 @@ class _Base:
         #: RNG or a deterministic test - and see secrets.generate_note_secret
         #: for what a caller takes on by doing so.
         self.rng = rng
-        #: What this client insists a SERVICE does. The default demands a cs1
-        #: on every output named by cp1 and a mintPubkey on every
-        #: withdrawRequest, while tolerating an uncertified output named by a
-        #: bearer h from a mint with no signer. See
-        #: :class:`~lnurlcash_kit.protocol.Policy`.
+        #: The default requires a certificate for every swap output and
+        #: the mint signing key on note lookups.
         self.policy = policy
-        #: How many times to re-send a rotate, split or merge whose outcome the
-        #: transport lost. LUD-25 requires a SERVICE to answer a byte-identical
-        #: retry with the original success ("Retrying a mutation"), so
-        #: re-sending resolves the ambiguity rather than compounding it: a
-        #: conforming SERVICE replays, and one that refuses leaves the caller
-        #: exactly where an un-retried failure would have.
-        #:
-        #: Only ever applied to a request marked ``replayable``, which a melt
-        #: never is. Zero gives up on the first ambiguous answer.
+        #: Re-send the same swap or melt after a lost answer. Zero disables retries.
         self.mutation_retries = max(0, mutation_retries)
 
     def _guard(self, url: str) -> None:
@@ -111,17 +100,7 @@ class _Base:
         )
 
     def _attempts(self, request: Request) -> int:
-        """How many times this request may be re-sent after the first try.
-
-        Only a rotate, split or merge - the mutations LUD-25's replay rule
-        covers, which is what makes re-sending safe rather than a second burn.
-        A read has nothing to resolve by asking again, and a melt has no replay
-        guarantee at all.
-
-        The same Request goes out each time rather than a rebuilt one: the
-        replay is matched on the notes the k1s open, p1, p2 and amount, so a
-        regenerated secret would make the retry a DIFFERENT mutation.
-        """
+        """Bound retries to requests whose exact replay the protocol defines."""
         return self.mutation_retries if request.replayable else 0
 
     @staticmethod
@@ -157,7 +136,10 @@ class LnurlcashClient(_Base):
 
     def _attempt(self, client: httpx.Client, request: Request) -> Any:
         try:
-            response = client.get(request.url)
+            response = client.request(
+                request.method, request.url, content=request.body, follow_redirects=False,
+                headers={"Content-Type": "application/x-www-form-urlencoded"} if request.body is not None else None,
+            )
         except Exception as err:
             raise self._preserve(request, self._transport_failure(err)) from err
         try:
@@ -173,12 +155,18 @@ class LnurlcashClient(_Base):
         self._guard(request.url)
         client = self._client or httpx.Client(timeout=self.timeout)
         try:
+            lost = None
             for attempt in range(self._attempts(request) + 1):
                 try:
                     return self._attempt(client, request)
-                except AmbiguousMint:
+                except AmbiguousMint as err:
+                    lost = err
                     if attempt >= self._attempts(request):
                         raise
+                except LnurlcashError as err:
+                    if lost is not None and not isinstance(err, UnverifiableNote):
+                        raise lost from err
+                    raise
             raise AssertionError("unreachable")  # pragma: no cover
         finally:
             if self._owned:
@@ -243,7 +231,7 @@ class LnurlcashClient(_Base):
         return self._run(protocol.invoice_request(pay_callback, amount_msat))
 
     def request_mint_invoice(
-        self, pay_callback: str, amount_msat: int, mint_secret: str
+        self, pay_request: PayRequestInfo, amount_msat: int, mint_secret: str
     ) -> InvoiceResult:
         """An invoice that mints a note the caller already holds the secret to.
 
@@ -252,8 +240,11 @@ class LnurlcashClient(_Base):
         and a paid invoice whose secret was lost is a note nobody can spend.
         """
         return self._run(
-            protocol.mint_invoice_request(pay_callback, amount_msat, mint_secret)
+            protocol.mint_invoice_request(pay_request, amount_msat, mint_secret)
         )
+
+    def fetch_melt_status(self, verify_url: str) -> str:
+        return self._run(protocol.melt_verify_request(verify_url))
 
     def fetch_invoice_verification(self, verify_url: str) -> VerifyResult:
         return self._run(protocol.verify_request(verify_url))
@@ -267,8 +258,7 @@ class LnurlcashClient(_Base):
         information, so keep everything.
         """
         try:
-            self.fetch_note_info(url)
-            return "live"
+            return "live" if self.fetch_note_info(url).max_withdrawable > 0 else "gone"
         except (NoteSpent, NoteUnknown):
             return "gone"
         except Exception:
@@ -285,11 +275,7 @@ class LnurlcashClient(_Base):
         then rotate it before further use.
 
         Neither response carries an amount - the spec's only source of truth is
-        an informational GET - and a fee-charging SERVICE may have deducted
-        from a split's change or refunded into a merge's result. That GET puts
-        k1 on the wire, so a rotate follows, best-effort.
-
-        Returns ``(k1, amount_msat, signature, callback)``.
+        a private lookup. The subsequent rotate moves the note to a fresh secret.
         """
         info = self.fetch_note_info(
             with_new_k1(base_url, k1, expected_amount_msat, signature)
@@ -323,7 +309,10 @@ class AsyncLnurlcashClient(_Base):
 
     async def _attempt(self, client: httpx.AsyncClient, request: Request) -> Any:
         try:
-            response = await client.get(request.url)
+            response = await client.request(
+                request.method, request.url, content=request.body, follow_redirects=False,
+                headers={"Content-Type": "application/x-www-form-urlencoded"} if request.body is not None else None,
+            )
         except Exception as err:
             raise self._preserve(request, self._transport_failure(err)) from err
         try:
@@ -339,12 +328,18 @@ class AsyncLnurlcashClient(_Base):
         self._guard(request.url)
         client = self._client or httpx.AsyncClient(timeout=self.timeout)
         try:
+            lost = None
             for attempt in range(self._attempts(request) + 1):
                 try:
                     return await self._attempt(client, request)
-                except AmbiguousMint:
+                except AmbiguousMint as err:
+                    lost = err
                     if attempt >= self._attempts(request):
                         raise
+                except LnurlcashError as err:
+                    if lost is not None and not isinstance(err, UnverifiableNote):
+                        raise lost from err
+                    raise
             raise AssertionError("unreachable")  # pragma: no cover
         finally:
             if self._owned:
@@ -411,23 +406,25 @@ class AsyncLnurlcashClient(_Base):
         return await self._run(protocol.invoice_request(pay_callback, amount_msat))
 
     async def request_mint_invoice(
-        self, pay_callback: str, amount_msat: int, mint_secret: str
+        self, pay_request: PayRequestInfo, amount_msat: int, mint_secret: str
     ) -> InvoiceResult:
         """An invoice that mints a note the caller already holds the secret to.
 
         **Persist ``mint_secret`` before paying the invoice this returns.**
         """
         return await self._run(
-            protocol.mint_invoice_request(pay_callback, amount_msat, mint_secret)
+            protocol.mint_invoice_request(pay_request, amount_msat, mint_secret)
         )
+
+    async def fetch_melt_status(self, verify_url: str) -> str:
+        return await self._run(protocol.melt_verify_request(verify_url))
 
     async def fetch_invoice_verification(self, verify_url: str) -> VerifyResult:
         return await self._run(protocol.verify_request(verify_url))
 
     async def probe_burned_note(self, url: str) -> str:
         try:
-            await self.fetch_note_info(url)
-            return "live"
+            return "live" if (await self.fetch_note_info(url)).max_withdrawable > 0 else "gone"
         except (NoteSpent, NoteUnknown):
             return "gone"
         except Exception:

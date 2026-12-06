@@ -138,6 +138,7 @@ class Cs1:
 
     amount_msat: int
     signature: bytes
+    signed_at: int | None = None
 
 
 def _encode_cs1_amount_suffix(amount_msat: int) -> str:
@@ -174,7 +175,9 @@ def _decode_cs1_amount_suffix(value: str) -> int | None:
     return number // 10
 
 
-def encode_cs1_with_amount(amount_msat: int, signature: bytes) -> str:
+def encode_cs1_with_amount(
+    amount_msat: int, signature: bytes, signed_at: int | None = None
+) -> str:
     """Encode a current certificate whose prefix carries ``amount_msat``
     using BOLT 11 amount suffix rules.
 
@@ -183,7 +186,15 @@ def encode_cs1_with_amount(amount_msat: int, signature: bytes) -> str:
     """
     if isinstance(amount_msat, bool) or not isinstance(amount_msat, int) or amount_msat < 0:
         raise ProtocolError("amount_msat must be a non-negative integer")
-    return _encode_fixed("cs" + _encode_cs1_amount_suffix(amount_msat), signature, 65)
+    if len(signature) != 65 or signature[64] > 3:
+        raise ProtocolError("a certificate requires a 65-byte recoverable signature")
+    if signed_at is None:
+        payload = signature
+    else:
+        if type(signed_at) is not int or not 0 <= signed_at < 2**32:
+            raise ProtocolError("signed_at must be Unix seconds in the uint32 range")
+        payload = signature + signed_at.to_bytes(4, "big")
+    return _encode_fixed("cs" + _encode_cs1_amount_suffix(amount_msat), payload, len(payload))
 
 
 def decode_cs1_with_amount(value: str) -> Cs1 | None:
@@ -194,18 +205,25 @@ def decode_cs1_with_amount(value: str) -> Cs1 | None:
     what LUD-25 has a SERVICE issue, and nothing else is a current
     certificate.
     """
+    return _decode_cs1_with_amount(value, allow_untimed=False)
+
+
+def _decode_cs1_with_amount(value: str, *, allow_untimed: bool) -> Cs1 | None:
     if not isinstance(value, str):
         return None
     decoded = bech32.decode(value.strip(), constant=bech32.BECH32M)
     if decoded is None:
         return None
     prefix, payload = decoded
-    if not prefix.startswith("cs") or len(payload) != 65 or payload[64] > 3:
+    allowed_lengths = (65, 69) if allow_untimed else (69,)
+    if not prefix.startswith("cs") or len(payload) not in allowed_lengths or payload[64] > 3:
         return None
     amount_msat = _decode_cs1_amount_suffix(prefix[2:])
     if amount_msat is None:
         return None
-    return Cs1(amount_msat, payload)
+    return Cs1(
+        amount_msat, payload[:65], int.from_bytes(payload[65:], "big") if len(payload) == 69 else None
+    )
 
 
 def is_cs1_with_amount(value: str) -> bool:
@@ -214,7 +232,7 @@ def is_cs1_with_amount(value: str) -> bool:
 
 def decode_any_cs1(value: str) -> bytes | None:
     """Return the signature from either a current or legacy certificate."""
-    current = decode_cs1_with_amount(value)
+    current = _decode_cs1_with_amount(value, allow_untimed=True)
     return current.signature if current is not None else decode_cs1(value)
 
 

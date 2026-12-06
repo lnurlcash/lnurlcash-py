@@ -44,6 +44,7 @@ from .recoverable import (
     SpendKind,
     decode_cp1,
     decode_cs1,
+    _decode_cs1_with_amount,
     decode_cs1_with_amount,
     decode_cx1,
     decode_spend,
@@ -55,6 +56,8 @@ from .secrets import is_preimage
 from .spend import bearer_hash_of_leaf, bearer_note_id, spend_domain_of
 
 _LIGHTNING_SIGNED_MESSAGE_PREFIX = b"Lightning Signed Message:"
+from .spend import _tagged_hash
+
 _DOMAIN_TAG = "LNURLcash"
 
 
@@ -88,8 +91,8 @@ def address_proof_message(
     except ProtocolError:
         raise ProtocolError("an address proof names the SERVICE's domain") from None
     username = username.strip().lower() if isinstance(username, str) else ""
-    if not username:
-        raise ProtocolError("an address proof names a username")
+    if not username or username in ("mint", "_") or any(c not in "abcdefghijklmnopqrstuvwxyz0123456789-_." for c in username):
+        raise ProtocolError("an address proof requires a valid LUD-16 username")
     if action not in ("register", "update", "unregister"):
         raise ProtocolError("an address proof action is register, update or unregister")
     if cx1 is not None:
@@ -100,10 +103,10 @@ def address_proof_message(
     if action == "unregister":
         if cx1 is not None:
             raise ProtocolError("an unregister proof binds no cx1")
-        return f"{_DOMAIN_TAG}:unregister:{domain}:{username}"
+        return f"{domain}:{username}"
     if cx1 is None:
         raise ProtocolError(f"a {action} proof binds the cx1 it puts on file")
-    return f"{_DOMAIN_TAG}:{action}:{domain}:{username}:{cx1}"
+    return f"{domain}:{username}:{cx1}"
 
 
 def address_proof_digest(
@@ -112,7 +115,8 @@ def address_proof_digest(
     """:func:`address_proof_message`, hashed to the 32-byte digest that is
     actually signed: the message is variable-length, and most Schnorr signers
     only take 32 bytes."""
-    return sha256(address_proof_message(action, domain, username, cx1).encode("utf-8")).digest()
+    message = address_proof_message(action, domain, username, cx1)
+    return _tagged_hash(f"{_DOMAIN_TAG}/{action}", message.encode("utf-8"))
 
 
 def sign_address_proof(
@@ -177,27 +181,32 @@ def _require_note_id(k1: str) -> str:
     return note_id
 
 
-def note_signature_message(k1: str, domain: str, amount_msat: int) -> str:
+def note_signature_message(k1: str, domain: str, amount_msat: int, signed_at: int | None = None) -> str:
     """The message a SERVICE certifies for the note ``k1`` spends at
     ``domain`` (a note URL, a mint URL or a bare host): over ``hex(Q)``.
     Raises ``ProtocolError`` for a ``k1`` that is no spend or a ``domain``
     that names none."""
-    return note_signature_message_for_hash(_require_note_id(k1), domain, amount_msat)
+    return note_signature_message_for_hash(_require_note_id(k1), domain, amount_msat, signed_at)
 
 
-def note_signature_message_for_hash(note_id: str, domain: str, amount_msat: int) -> str:
+def note_signature_message_for_hash(note_id: str, domain: str, amount_msat: int, signed_at: int | None = None) -> str:
     """The same message over a note id given directly, ``hex(Q)``, used exactly
     as given, lowercased: all a watcher holding only a ``cx1`` has. Raises
     ``ProtocolError`` for a ``domain`` that names none."""
-    return f"{_DOMAIN_TAG}:{spend_domain_of(domain)}:{amount_msat}:{note_id.strip().lower()}"
+    message = f"{_DOMAIN_TAG}:{spend_domain_of(domain)}:{amount_msat}:{note_id.strip().lower()}"
+    if signed_at is None:
+        return message
+    if type(signed_at) is not int or not 0 <= signed_at < 2**32:
+        raise ProtocolError("signed_at must be Unix seconds in the uint32 range")
+    return f"{message}:{signed_at}"
 
 
-def note_signature_digest(k1: str, domain: str, amount_msat: int) -> bytes:
-    return note_signature_digest_for_hash(_require_note_id(k1), domain, amount_msat)
+def note_signature_digest(k1: str, domain: str, amount_msat: int, signed_at: int | None = None) -> bytes:
+    return note_signature_digest_for_hash(_require_note_id(k1), domain, amount_msat, signed_at)
 
 
-def note_signature_digest_for_hash(note_id: str, domain: str, amount_msat: int) -> bytes:
-    return _lightning_signed_digest(note_signature_message_for_hash(note_id, domain, amount_msat))
+def note_signature_digest_for_hash(note_id: str, domain: str, amount_msat: int, signed_at: int | None = None) -> bytes:
+    return _lightning_signed_digest(note_signature_message_for_hash(note_id, domain, amount_msat, signed_at))
 
 
 def legacy_note_signature_message_for_hash(note_id: str, amount_msat: int) -> str:
@@ -249,12 +258,12 @@ def _certificate_bytes(signature: str, amount_msat: int, lenient: bool) -> bytes
     if not isinstance(signature, str):
         return None
     trimmed = signature.strip()
-    current = decode_cs1_with_amount(trimmed)
+    current = _decode_cs1_with_amount(trimmed, allow_untimed=True)
     if current is not None:
         # An amount-bearing cs1 must state the amount it signs: a payload
         # moved under another amount's prefix would otherwise verify while
         # displaying an amount nobody certified.
-        return current.signature if current.amount_msat == amount_msat else None
+        return current.signature if current.amount_msat == amount_msat and current.signed_at is None else None
     if not lenient:
         return None
     raw = decode_cs1(trimmed)
@@ -311,12 +320,16 @@ def verify_note_signature_hash(
     Never raises."""
     if not _is_hex_id(note_id.strip() if isinstance(note_id, str) else note_id):
         return False
+    certificate = decode_cs1_with_amount(signature)
+    if certificate is None or certificate.amount_msat != amount_msat:
+        return False
     try:
-        digest = note_signature_digest_for_hash(note_id.strip(), domain, amount_msat)
+        digest = note_signature_digest_for_hash(
+            note_id.strip(), domain, amount_msat, certificate.signed_at
+        )
     except ProtocolError:
         return False
-    raw = _certificate_bytes(signature, amount_msat, lenient=False)
-    return raw is not None and _recovers_to(digest, raw, False, mint_pubkey_hex)
+    return _recovers_to(digest, certificate.signature, False, mint_pubkey_hex)
 
 
 def verify_legacy_note_signature_hash(
@@ -347,6 +360,15 @@ def _certified_over(
 ) -> Certification:
     if verify_note_signature_hash(output_key, domain, amount_msat, signature, mint_pubkey):
         return Certification.CERTIFIED_OVER_Q
+    old = _decode_cs1_with_amount(signature, allow_untimed=True)
+    if old is not None and old.signed_at is None and old.amount_msat == amount_msat:
+        try:
+            digest = note_signature_digest_for_hash(output_key, domain, amount_msat)
+        except ProtocolError:
+            pass
+        else:
+            if _recovers_to(digest, old.signature, False, mint_pubkey):
+                return Certification.CERTIFIED_OVER_LEGACY_Q
     if verify_legacy_note_signature_hash(output_key, amount_msat, signature, mint_pubkey):
         return Certification.CERTIFIED_OVER_LEGACY_Q
     if bearer_hash is not None and verify_legacy_note_signature_hash(
@@ -437,7 +459,7 @@ def verify_note_url(note_url: str, mint_pubkey_hex: str) -> tuple[int | None, Ce
         return None, Certification.NOT_CERTIFIED
     if not k1 or not signature:
         return None, Certification.NOT_CERTIFIED
-    certificate = decode_cs1_with_amount(signature)
+    certificate = _decode_cs1_with_amount(signature, allow_untimed=True)
     amount = certificate.amount_msat if certificate is not None else note_declared_amount(note_url)
     if amount is None:
         return None, Certification.NOT_CERTIFIED

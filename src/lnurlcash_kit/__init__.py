@@ -47,6 +47,7 @@ from .fees import (
     describe_mint_fee,
     format_fee_percent,
     gross_up_for_mint_fee,
+    parse_fees,
     parse_mint_fee,
 )
 from .note import (
@@ -210,7 +211,7 @@ from .urls import (
     to_lud17w,
 )
 
-__version__ = "0.3.0"
+__version__ = "0.4.0"
 
 __all__ = [
     "AsyncLnurlcashClient",
@@ -234,6 +235,7 @@ __all__ = [
     "describe_mint_fee",
     "format_fee_percent",
     "gross_up_for_mint_fee",
+    "parse_fees",
     "parse_mint_fee",
     "build_note_info_url_by_hash",
     "build_note_url",

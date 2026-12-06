@@ -8,7 +8,8 @@ pip install lnurlcash-kit
 ```
 
 This is an early `0.x` release tracking a **draft** spec. Pin an exact
-version.
+version. This branch tracks LUD-25 and LUD-26 at `b071263`, with conformance
+0.19.0.
 
 ## What a bearer note is
 
@@ -39,10 +40,9 @@ if url is None:
 info = client.fetch_note_info(url)         # what is it actually worth?
 print(info.max_withdrawable, "msat")
 
-fresh = client.rotate_note(info.callback, info.k1)   # that GET exposed the secret
+fresh = client.rotate_note(info.callback, info.k1)   # form-encoded swap POST
 
-# The mint certifies the new note over its hex(Q) when it has a signer, and
-# omits the certificate when it has none.
+# Check the mint’s certificate for the new note.
 if fresh.signature is not None:
     verify_note_signature(
         fresh.k1, url, info.max_withdrawable, fresh.signature, info.mint_pubkey
@@ -62,14 +62,14 @@ async with httpx.AsyncClient() as http:
 ### Bring your own HTTP stack
 
 Everything about the protocol lives in `lnurlcash_kit.protocol`, with no I/O
-in it. Each operation is a `Request`: a URL to GET, a parser, and the fresh
-secrets that must survive if the answer is lost.
+in it. Each operation is a `Request` with a method, URL, optional form body,
+response parser and any fresh secrets.
 
 ```python
 from lnurlcash_kit import protocol
 
 req = protocol.rotate_request(callback, k1)
-body = your_http_get(req.url)              # aiohttp, requests, anything
+body = your_http_request(req.method, req.url, req.body)  # set form content type for POST
 try:
     result = req.parse(body)
 except AmbiguousMint:
@@ -83,7 +83,7 @@ response means: neither of them decides.
 
 **1. Never let the service generate a replacement secret.** On rotate, split
 and merge the *wallet* draws a fresh 32-byte preimage and discloses only its
-`h = sha256(preimage)`, as `p1` (and `p2`). A service-issued replacement has,
+`h = sha256(preimage)`, as `p`. A service-issued replacement has,
 structurally, been seen by that service, so a "rotate" that accepts one
 closes no exposure at all. This library generates them and ignores any `k1` a
 non-compliant service hands back.
@@ -105,74 +105,29 @@ except AmbiguousMutation as err:
 
 `RequestRefused` is the opposite and safe: nothing left the process.
 
-**3. A retried mutation is now a replay, not a double spend.** Every mutation
-is a GET, HTTP treats GET as idempotent, and an LNURLcash mutation is not — the
-first attempt burns the input. For most of this draft's life that was the
-sharpest edge in the protocol: a stack that resent a dropped GET got "already
-spent" for the second attempt, which reads as a *definitive* rejection, so the
-fresh secret got discarded along with the note the service had just minted. The
-hazard broke the [Kotlin](https://github.com/lnurlcash/lnurlcash-kotlin)
-and [Go](https://github.com/lnurlcash/lnurlcash-go) siblings during
-development, by two different mechanisms.
+**3. Retry the same request after a lost answer.** Swaps send a form POST
+with repeated `k1` and ordered `p` and `amount` fields. The last output
+receives the remainder. A successful swap returns certificates in `c`, in
+output order. The default policy requires each certificate. A confirmed
+swap missing one raises `UnverifiableNote` and carries every fresh secret
+the client generated. An explicit `Policy(require_signatures=False)` admits
+unsigned bearer outputs for compatibility.
 
-LUD-25 closed it. A service MUST answer a byte-identical rotate, split or merge
-with the success it already returned, signatures and all where there were any.
-So this library re-sends one whose answer was lost, and an unstoppable
-transport retry is now simply invisible:
+Both clients retry a lost swap or melt answer once by default. The retry
+reuses the original request, including its outputs or `pr`. Set
+`mutation_retries=0` to disable this. A custom HTTP transport should disable
+its own retries.
 
-```python
-# the connection dropped after the mint applied this. It completes anyway.
-fresh = client.rotate_note(callback, old_k1)
-```
+**4. Poll a confirmed melt.** Melt uses a GET carrying `pr`. Choose an
+invoice amount within the note's withdrawal bounds. The lower bound allows
+a whole-sat invoice for a note with a millisatoshi remainder. The mint keeps
+the remainder. Use `fetch_melt_status` on the returned verification URL to
+learn whether the payment settled or restored the note.
 
-`mutation_retries` sets how many times (default 1; `0` restores the old
-give-up-at-once behaviour). Only rotate, split and merge are re-sent — never a
-melt, which carries `pr`, is paid asynchronously and has no replay guarantee —
-and only an ambiguous failure, never a refusal the service actually considered.
-The re-sent request is byte-identical: the replay is matched on the notes the
-`k1`s open, `p1`, `p2` and `amount`, and a fresh secret would make it a
-different mutation.
-
-`httpx` does not retry by default, which is still what this library wants: a
-deliberate retry it counts is a different thing from an invisible one it does
-not. If you pass your own client, do not configure a retrying transport.
-
-**3b. An output named by a `cp1` is owed its certificate.** LUD-25 has a mint
-certify every note with a `cs1` over its `hex(Q)`, a bearer note included; it
-is a SHOULD, and a mint with no signer omits it. A rotate, split or merge to
-an output named by a `cp1` that the service confirms without its `cs1` (in
-`c`, or `c2` for a split's change; a mint from before luds `50d740a` sends
-`sig`/`sig2`, which are still read) raises `UnverifiableNote`, whatever the
-policy says: offline verification is the reason to name a note that way. An
-output named by a bearer `h` may have `signature=None`.
-
-`UnverifiableNote` **carries the fresh secrets** the library generated,
-because the mutation landed and the note it minted is real. Read them with
-`new_secrets_of` and persist them before anything else. It is empty after a
-`*_with_hash` call, whose caller named the output and already holds its key.
-
-Two `Policy` fields tune the rest. `require_signatures=True` demands a
-certificate for an output named by a bearer `h` too. `require_mint_pubkey`
-(default `True`) makes `fetch_note_info` raise `ProtocolError` for a
-`withdrawRequest` publishing no valid `mintPubkey`; set it `False` for a mint
-that publishes none.
-
-```python
-client = LnurlcashClient(policy=Policy(require_signatures=True))
-```
-
-**4. A melt's `OK` means "in flight", not "spent".** The service pays
-asynchronously and only burns the note once the payment settles, restoring it
-if the payment fails. A failed melt is never reported back through the
-callback — it is only observable as the note becoming spendable again. Other
-operations on that `k1` raise `NotePending` meanwhile; retry, never read it as
-spent.
-
-**5. Rotate the instant you claim a minted note.** The preimage that mints a
-note is generated by the service, and if it serves
-[LUD-21](https://github.com/lnurl/luds/blob/luds/21.md) `verify`, *anyone* who
-saw the unpaid invoice can poll for it — the payment hash travels inside the
-invoice. First rotater wins.
+**5. Persist the output before paying a mint invoice.** Pass the parsed
+`PayRequestInfo` to `request_mint_invoice`. Read `credit_msat` from its
+response before paying, and save the preimage you passed in. The payment's
+Lightning preimage is separate from the note's spend.
 
 ## Seed derivation
 
@@ -195,8 +150,8 @@ Below `S` the layout is BIP-44's `account'/chain/index`, with a third chain
 for keys that may be shared:
 
 ```
-S/a'/0/i       wallet:  every note the wallet mints, rotates or merges into, and a split's p1
-S/a'/1/i       change:  a split's p2
+S/a'/0/i       wallet:  every note the wallet mints, rotates or merges into, and a split's first output
+S/a'/1/i       change:  a split's change
 S/a'/2/n'      share n, exported as its cx1
 S/a'/2/n'/i    note i of share n, credited by the SERVICE
 ```
@@ -272,7 +227,7 @@ share = derive_share_node(s, 0, n)
 cx1 = encode_cx1(cash_node_to_cx1(share))                  # 113 characters
 q = derive_note_pubkey(decode_cx1(cx1), j)                 # CKDpub, what a mint credits
 
-client.rotate_note_with_hash(callback, ck1, encode_cp1(key.output_key))  # sent as p1; its cs1 is owed
+client.rotate_note_with_hash(callback, ck1, encode_cp1(key.output_key))  # sent as p; its cs1 is owed
 ```
 
 All-zero `aux_rand` makes a `ck1` a deterministic function of the key and the
@@ -292,8 +247,8 @@ witness, and its time claim against its own clock (`check_time_claim`
 predicts the answer).
 
 A certificate, `cs1…`, carries the amount in its prefix by BOLT 11 amount
-rules and signs `LNURLcash:<domain>:<amount_msat>:<hex(Q)>`, so it names the
-one mint on that domain. The recovery id is last, 0 to 3. A recipient checks a
+rules and signs `LNURLcash:<domain>:<amount_msat>:<hex(Q)>:<t>`, so it names the
+one mint on that domain. The recovery ID (0 to 3) precedes the four-byte timestamp. A recipient checks a
 note offline from its URL alone:
 
 ```python
@@ -303,8 +258,7 @@ certified = verify_note_signature(k1, note_url, amount_msat, cs1, mint_pubkey)
 ```
 
 Both return a `Certification`: `CERTIFIED_OVER_Q`, as LUD-25 specifies;
-`CERTIFIED_OVER_LEGACY_Q` for a certificate over `hex(Q)` with no domain, as
-mints signed before luds `92abbb3` (a mint should re-issue `c`);
+`CERTIFIED_OVER_LEGACY_Q` for a certificate over `hex(Q)` from before timed certificates (a mint should re-issue `c`);
 `CERTIFIED_OVER_HASH` for a bearer note certified over its `h` by a mint from
 before notes were keyed by `Q`; or `NOT_CERTIFIED`, the only falsy one.
 `verify_note_signature` checks that `k1` opens its note at the URL's domain
@@ -314,25 +268,20 @@ certificates only, as a `bool`); `verify_legacy_note_signature_hash` reads the
 old messages. A certificate proves issuance, not that the note is still
 outstanding: rotate a received note once online.
 
-`encode_cs1_with_amount`, `decode_cs1_with_amount` and `is_cs1_with_amount`
+`encode_cs1_with_amount(amount_msat, signature, signed_at)`, `decode_cs1_with_amount` and `is_cs1_with_amount`
 are the current wire API; the fixed-prefix `encode_cs1`, `decode_cs1` and
 `is_cs1` remain for legacy certificates, and `decode_any_cs1` and
 `is_any_cs1` accept either.
 
 On the wire, a spend goes anywhere a `k1` does. An output, a `cp1` or a
-bearer `h`, goes as `p1`/`p2` on a rotate, split or merge, as `p` on a lookup,
+bearer `h`, goes as `p` in the form body of a swap, as `p` on a lookup,
 and as the comment on a mint invoice (a bearer `h` also as `h`, for mints that
 took that parameter first). A `cp1` whose key is not a curve point is refused
 before anything is sent.
 
 A registered Lightning Address (LUD-26) is proved by the share's own key, a
-BIP-340 signature over `sha256` of one of
-
-```
-LNURLcash:register:<domain>:<username>:<cx1>
-LNURLcash:update:<domain>:<username>:<new cx1>
-LNURLcash:unregister:<domain>:<username>
-```
+BIP-340 signature over a tagged hash with tag `LNURLcash/<action>` and message
+`<domain>:<username>:<cx1>`. Unregister omits the `cx1`.
 
 The username is lowercased; the `cx1` binds the proof to the share it puts on
 file, and the domain to the one SERVICE. `address_proof_message`,
@@ -341,13 +290,10 @@ domain, username, cx1)` build and sign them, and `verify_address_proof` is the
 SERVICE's check against `x(P)` of the signer's `cx1`. An update's PUT carries
 an `update` proof by the key on file and a `register` proof by the new share.
 
-A mint's third `Mint fees` value is LUD-26's address fee:
-`parse_mint_fee` returns it as `MintFee.address_fee_msat`, and `Mint fees:
-0,0,21000` is an address fee alone. To pay a Lightning Address at the note's own
-mint with the note itself, `internal_transfer_request(pay_request, note_domain,
-k1, amount_msat)` builds the callback request (refused unless the address's
-`withdrawLink` is on the note's domain) and `parse_internal_transfer` reads the
-answer.
+Mint fees come from `lnurlcash.fees` (`base_msat` and `ppm`). Address
+registration quotes its fee in the returned invoice. To pay a Lightning
+Address at the note's own mint, `internal_transfer_request` builds a form
+POST and `parse_internal_transfer` reads the answer.
 
 Three things worth knowing:
 
@@ -361,9 +307,8 @@ Three things worth knowing:
   address. Use a fresh share for every party, and rotate received notes into
   wallet notes promptly: a leaked note key together with its `cx1` exposes
   every other note still on that share.
-- **Compare notes by `note_id_of`, never by the string.** `fetch_note_info`
-  does: a mint that echoes another spend of the same note, valid at that
-  mint, has named that note, and only a different note is refused.
+- **Compare notes by `note_id_of`.** `fetch_note_info` checks the spend locally
+  and sends its public reference.
 
 **A tree rooted in a Nostr key.** This one is ours, not LUD-25's. A holder
 with no BIP-39 words, such as a hardware signer that keeps only its identity
